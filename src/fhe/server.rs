@@ -5,6 +5,7 @@
 //! only place a bootstrap happens: 77 blind rotations in three layers.
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use tfhe::core_crypto::fft_impl::fft64::math::fft::Fft;
 use tfhe::core_crypto::prelude::*;
 
@@ -14,6 +15,7 @@ use crate::caesar::ALPHABET;
 use crate::scoring::WEIGHTS;
 
 /// The evaluation key as it travels: masks replaced by a CSPRNG seed.
+#[derive(Serialize, Deserialize)]
 pub struct SeededEvaluationKey {
     pub bsk: SeededLweBootstrapKeyOwned<u64>,
     pub ksk: SeededLweKeyswitchKeyOwned<u64>,
@@ -29,6 +31,7 @@ pub struct EvaluationKey {
 
 /// A Caesar ciphertext: its letters one-hot encoded into the coefficients of
 /// ring ciphertexts. See [`layout`](super::layout).
+#[derive(Serialize, Deserialize)]
 pub struct EncryptedLetters {
     pub list: SeededGlweCiphertextListOwned<u64>,
 }
@@ -41,14 +44,27 @@ pub struct EncryptedScores {
 
 /// The most likely shift, as an element of `Z_26` on the torus, encrypted
 /// under the big LWE key.
+#[derive(Serialize, Deserialize)]
 pub struct EncryptedKey {
     pub ct: LweCiphertextOwned<u64>,
+}
+
+impl EncryptedKey {
+    /// Whether this ciphertext has the shape `params` says an answer has.
+    pub fn fits(&self, params: &Params) -> bool {
+        self.ct.lwe_size() == params.big_lwe_size()
+            && self.ct.ciphertext_modulus() == params.modulus()
+    }
 }
 
 impl SeededEvaluationKey {
     /// Check the key against `params`, regenerate its masks and move the
     /// bootstrapping key to the Fourier domain.
     pub fn expand(self, params: Params) -> Result<EvaluationKey, Error> {
+        // These come off the wire. Check every dimension, and that the data
+        // really has the length the dimensions imply, before touching it.
+        let n = params.polynomial_size.0;
+        let rows = params.glwe_dimension.to_glwe_size().0;
         let bsk = &self.bsk;
         if bsk.input_lwe_dimension() != params.lwe_dimension
             || bsk.glwe_size() != params.glwe_dimension.to_glwe_size()
@@ -56,6 +72,7 @@ impl SeededEvaluationKey {
             || bsk.decomposition_base_log() != params.pbs_base_log
             || bsk.decomposition_level_count() != params.pbs_level
             || bsk.ciphertext_modulus() != params.modulus()
+            || bsk.as_ref().len() != params.lwe_dimension.0 * params.pbs_level.0 * rows * n
         {
             return Err(Error::Malformed("bootstrapping key"));
         }
@@ -65,6 +82,7 @@ impl SeededEvaluationKey {
             || ksk.decomposition_base_log() != params.ks_base_log
             || ksk.decomposition_level_count() != params.ks_level
             || ksk.ciphertext_modulus() != params.modulus()
+            || ksk.as_ref().len() != params.big_lwe_dimension().0 * params.ks_level.0
         {
             return Err(Error::Malformed("key-switching key"));
         }
@@ -128,6 +146,7 @@ impl EvaluationKey {
         if list.glwe_size() != p.glwe_dimension.to_glwe_size()
             || list.polynomial_size() != p.polynomial_size
             || list.ciphertext_modulus() != p.modulus()
+            || list.as_ref().len() % p.polynomial_size.0 != 0
         {
             return Err(Error::Malformed("letter ciphertexts"));
         }

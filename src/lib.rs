@@ -9,8 +9,13 @@
 //! * [`scoring`] — the frequency analysis, in the clear. This is the reference
 //!   that the homomorphic circuit must agree with.
 //! * [`fhe`] — the same analysis on encrypted letters.
+//! * [`wire`], [`service`], [`remote`] — the protocol, the HTTP server and the
+//!   HTTP client around it.
 
 pub mod caesar;
 pub mod fhe;
+pub mod remote;
 pub mod sample;
 pub mod scoring;
+pub mod service;
+pub mod wire;

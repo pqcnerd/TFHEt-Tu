@@ -1,5 +1,6 @@
 //! The client: the only party that ever holds a secret key.
 
+use serde::{Deserialize, Serialize};
 use tfhe::core_crypto::prelude::*;
 
 use super::layout::{decode_key, Layout};
@@ -8,13 +9,21 @@ use super::{Params, MAX_CIPHERTEXTS};
 use crate::caesar::ALPHABET;
 
 /// The client's secret key material.
+#[derive(Serialize, Deserialize)]
 pub struct ClientKey {
+    /// Not stored: there is one parameter set, named by [`crate::wire::PROTOCOL`].
+    #[serde(skip)]
     params: Params,
     /// The ring key letters are encrypted under, and the answer comes back under.
     glwe_sk: GlweSecretKeyOwned<u64>,
     /// The small key bootstraps run over. The client never encrypts under it;
     /// it exists only inside the evaluation key.
     lwe_sk: LweSecretKeyOwned<u64>,
+}
+
+/// A fresh random 128-bit identifier, for naming an evaluation key.
+pub fn random_id() -> u128 {
+    new_seeder().seed().0
 }
 
 impl ClientKey {
@@ -134,6 +143,9 @@ impl ClientKey {
     }
 
     /// Decrypt the server's answer: the shift it believes was used.
+    ///
+    /// Panics if the ciphertext has the wrong size for this key; check with
+    /// [`EncryptedKey::fits`] first if it came from somewhere untrusted.
     pub fn decrypt_key(&self, key: &EncryptedKey) -> u8 {
         let phase = decrypt_lwe_ciphertext(&self.glwe_sk.as_lwe_secret_key(), &key.ct);
         decode_key(phase.0)

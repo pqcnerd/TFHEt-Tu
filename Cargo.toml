@@ -7,8 +7,16 @@ description = "A server that cracks Caesar ciphers it cannot read, using TFHE."
 publish = false
 
 [dependencies]
+axum = "0.8.9"
+bincode = "1.3"
+clap = { version = "4.6.10", features = ["derive"] }
 rayon = "1"
+serde = { version = "1.0.230", features = ["derive"] }
 tfhe = { version = "1.9", features = ["shortint"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "signal"] }
+# Plain HTTP only. What travels is already encrypted; put a TLS proxy in front
+# if the link needs integrity.
+ureq = { version = "3.6.0", default-features = false }
 
 # FHE in an unoptimised build is unusably slow, and tfhe-rs's debug assertions
 # and overflow checks alone cost a factor of five. Tests get release codegen.
