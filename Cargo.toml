@@ -1,0 +1,21 @@
+[package]
+name = "et-tu"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91.1"
+description = "A server that cracks Caesar ciphers it cannot read, using TFHE."
+publish = false
+
+[dependencies]
+tfhe = { version = "1.9", features = ["shortint"] }
+
+# FHE in an unoptimised build is unusably slow, so optimise everything always.
+[profile.dev]
+opt-level = 3
+
+[profile.test]
+opt-level = 3
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
