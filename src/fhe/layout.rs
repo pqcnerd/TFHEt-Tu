@@ -1,44 +1,44 @@
 //! Where everything lives on the torus.
 //!
-//! Blind rotation takes an LWE ciphertext with phase `φ` and a polynomial `T`
-//! of degree < N, and returns a GLWE encryption of `T · X^(−φ̃)` in
-//! `Z[X]/(X^N + 1)`, where `φ̃ ≈ φ · 2N / q` is the phase rounded to one of 2N
-//! positions. Coefficient `k` of the result is `T[k + φ̃]` — or `−T[k + φ̃ − N]`
-//! once the index runs off the end, because `X^N = −1`.
+//! ## Letters: one-hot in the coefficients
 //!
-//! A bootstrap normally reads only coefficient 0. Here we read 26 of them.
+//! A ring ciphertext encrypts a polynomial of degree < N. Cut its
+//! coefficients into slots of 26; slot `j` holds letter `j` of the text as a
+//! one-hot vector, so letter `c` puts a single `δ` at coefficient `26·j + c`
+//! and nothing anywhere else. One ciphertext carries `⌊N/26⌋` letters.
 //!
-//! ## Letters
+//! Everything frequency analysis does up to the argmax is linear in that
+//! encoding. Adding the 26-coefficient slots together gives the histogram;
+//! correlating the histogram with the weight table gives the scores. The
+//! server does both on ciphertexts with additions and small constant
+//! multiplications — no bootstrap, almost no noise.
 //!
-//! Split the N positions into boxes of width `B`. A letter `c` is encrypted
-//! with phase `c · B` positions, and box `u` of the test polynomial holds
-//! `w[u mod 26]`. Reading coefficient `t · B + B/2` of the rotated polynomial
-//! lands in the middle of box `t + c`, which holds `w[(c + t) mod 26]`. With
-//! `t = −s mod 26` that is `w[(c − s) mod 26]`: this letter's contribution to
-//! the score of shift `s`. So a single blind rotation yields the letter's
-//! contribution to all 26 scores at once, and summing the rotated polynomials
-//! over all letters gives the complete score vector.
+//! Since an empty slot is all zeros, a short text and a long one look alike.
+//! And since the scale `δ` is inside the ciphertext, the client picks it so
+//! that its own text exactly fills the range the argmax can resolve, without
+//! telling the server how long that text is.
 //!
-//! `t + c` ranges over `0..=50`, so 51 boxes must fit below N; the negacyclic
-//! wrap would flip signs beyond that.
+//! ## Scores: positions on the upper half-turn
 //!
-//! ## Anti-letters
-//!
-//! Adding half a turn to a phase multiplies the rotated polynomial by
-//! `X^(−N) = −1`. A letter encrypted half a turn away is therefore an
-//! *anti-letter*: it subtracts exactly what the letter would add. A letter and
-//! its anti-letter cancel, which gives the client padding that the server
-//! cannot tell from text.
+//! A score reaches the server's argmax as a phase in `[guard, 1/2 − guard]`.
+//! Blind-rotating a constant polynomial by that phase gives a *thermometer*:
+//! `+WIN` in the coefficients below `N − φ̃`, `−WIN` above, where `φ̃` is the
+//! phase rounded to one of N positions. The argmax in [`server`](super::server)
+//! is built from those.
 
 use crate::caesar::ALPHABET;
-use crate::scoring::{MAX_WEIGHT, WEIGHTS};
+use crate::scoring::MAX_WEIGHT;
 
-/// Boxes needed by the score table: one per value of `t + c`.
-pub const BOXES: usize = 2 * ALPHABET - 1;
-
-/// Amplitude of a pairwise comparison bit: `±1/100` of a turn.
+/// Positions kept clear at either end of the half-turn that scores live on.
 ///
-/// A shift is the winner iff it wins all 25 of its comparisons, i.e. iff
+/// A score phase is rounded to a position with an error of about 5 positions
+/// (standard deviation). If that pushed it across 0 or N, the thermometer
+/// would come out negated, so the extremes stay ten standard deviations away.
+pub const GUARD_POSITIONS: u64 = 48;
+
+/// Amplitude of a thermometer: `±1/100` of a turn.
+///
+/// A shift is the winner iff it beats all 25 others, i.e. iff
 /// `(Σ ±1) − 24 > 0`. That quantity is odd and lies in `−49..=1`, so at this
 /// amplitude it stays within `±0.49` turns and is always at least `1/100` of a
 /// turn away from both places where the sign flips (0 and ±1/2).
@@ -47,24 +47,18 @@ pub const WIN: u64 = (1u128 << 64).div_ceil(100) as u64;
 /// The key is returned as an element of `Z_26` embedded in the torus.
 pub const KEY_MODULUS: u64 = ALPHABET as u64;
 
-/// Positions of the score table for a given ring degree.
+/// Positions and scales for a given ring degree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
     /// Ring degree `N`.
     pub polynomial_size: usize,
-    /// Positions per box, `B`. Always even.
-    pub box_width: usize,
 }
 
 impl Layout {
     pub fn new(polynomial_size: usize) -> Self {
         assert!(polynomial_size.is_power_of_two());
-        let box_width = (polynomial_size / BOXES) & !1;
-        assert!(box_width >= 2, "ring too small for {BOXES} boxes");
-        Self {
-            polynomial_size,
-            box_width,
-        }
+        assert!(polynomial_size >= 4 * GUARD_POSITIONS as usize);
+        Self { polynomial_size }
     }
 
     /// Torus distance between adjacent blind-rotation positions: `q / 2N`.
@@ -72,44 +66,41 @@ impl Layout {
         1u64 << (64 - (2 * self.polynomial_size).ilog2())
     }
 
-    /// Phase encoding the letter `c`.
-    pub fn letter_phase(&self, letter: u8) -> u64 {
-        assert!((letter as usize) < ALPHABET);
-        (letter as u64 * self.box_width as u64) * self.position()
+    /// Letters carried by one ciphertext.
+    pub fn letters_per_ciphertext(&self) -> usize {
+        self.polynomial_size / ALPHABET
     }
 
-    /// Phase encoding the anti-letter of `c`: half a turn from the letter.
-    pub fn anti_letter_phase(&self, letter: u8) -> u64 {
-        self.letter_phase(letter).wrapping_add(1 << 63)
+    /// The coefficient that is set when slot `slot` holds `letter`.
+    pub fn coefficient(&self, slot: usize, letter: usize) -> usize {
+        assert!(slot < self.letters_per_ciphertext() && letter < ALPHABET);
+        slot * ALPHABET + letter
     }
 
-    /// Coefficient of the summed rotated polynomial that holds `S(shift)`.
-    pub fn score_index(&self, shift: usize) -> usize {
-        assert!(shift < ALPHABET);
-        (ALPHABET - shift) % ALPHABET * self.box_width + self.box_width / 2
+    /// Torus width of the guard band.
+    pub fn guard(&self) -> u64 {
+        GUARD_POSITIONS * self.position()
     }
 
-    /// The score table as a polynomial: box `u` holds `w[u mod 26] · delta`.
-    /// Positions past the last box are zero.
-    pub fn score_table(&self, delta: u64) -> Vec<u64> {
-        (0..self.polynomial_size)
-            .map(|j| match j / self.box_width {
-                u if u < BOXES => WEIGHTS[u % ALPHABET] as u64 * delta,
-                _ => 0,
-            })
-            .collect()
+    /// Torus value of one score unit for a text of `letters` letters.
+    ///
+    /// No score exceeds `letters · MAX_WEIGHT`, so at this scale the scores
+    /// span the half-turn between the two guard bands and no further.
+    pub fn score_delta(&self, letters: usize) -> u64 {
+        let usable = (1u64 << 63) - 2 * self.guard();
+        usable / (letters.max(1) as u64 * MAX_WEIGHT as u64)
     }
-}
 
-/// Torus value of one score unit when `slots` ciphertexts are summed.
-///
-/// Scores are only ever compared through differences, and a difference of two
-/// scores is at most `slots · MAX_WEIGHT` in absolute value. The scale is chosen
-/// so that even this extreme stays `1/32` of a turn short of the half turn
-/// where a difference would wrap around and change sign.
-pub fn score_delta(slots: usize) -> u64 {
-    assert!(slots > 0);
-    ((1u64 << 63) - (1u64 << 59)) / (slots as u64 * MAX_WEIGHT as u64)
+    /// The plaintext polynomial of one ciphertext: `letters` one-hot encoded
+    /// into consecutive slots at scale `delta`.
+    pub fn one_hot(&self, letters: &[u8], delta: u64) -> Vec<u64> {
+        assert!(letters.len() <= self.letters_per_ciphertext());
+        let mut poly = vec![0u64; self.polynomial_size];
+        for (slot, &letter) in letters.iter().enumerate() {
+            poly[self.coefficient(slot, letter as usize)] = delta;
+        }
+        poly
+    }
 }
 
 /// Half of the torus value encoding the key `shift`.
@@ -130,82 +121,84 @@ pub fn decode_key(phase: u64) -> u8 {
 mod tests {
     use super::*;
 
-    /// Coefficient `k` of `table · X^(−rotation)` in `Z[X]/(X^N + 1)`.
-    fn rotated(table: &[u64], rotation: usize, k: usize) -> u64 {
-        let n = table.len();
+    #[test]
+    fn default_ring_carries_78_letters() {
+        let layout = Layout::new(2048);
+        assert_eq!(layout.letters_per_ciphertext(), 78);
+        assert!(layout.coefficient(77, 25) < 2048);
+    }
+
+    #[test]
+    fn one_hot_sets_one_coefficient_per_letter() {
+        let layout = Layout::new(2048);
+        let poly = layout.one_hot(&[4, 19, 19, 20], 7);
+        assert_eq!(poly.iter().filter(|&&x| x != 0).count(), 4);
+        assert_eq!(poly.iter().sum::<u64>(), 28);
+        for (slot, letter) in [(0, 4), (1, 19), (2, 19), (3, 20)] {
+            assert_eq!(poly[slot * 26 + letter], 7);
+        }
+    }
+
+    #[test]
+    fn scores_stay_between_the_guards() {
+        let layout = Layout::new(2048);
+        for letters in [0, 1, 2, 77, 78, 1000, 4992] {
+            let top = letters as u64 * MAX_WEIGHT as u64 * layout.score_delta(letters);
+            let phase = layout.guard() + top;
+            assert!(phase <= (1 << 63) - layout.guard());
+            if letters > 0 {
+                // …and the scale wastes less than a thousandth of the room.
+                let usable = ((1u64 << 63) - 2 * layout.guard()) as f64;
+                assert!(top as f64 >= usable * 0.999);
+            }
+        }
+    }
+
+    /// Coefficient `k` of `poly · X^(−rotation)` in `Z[X]/(X^N + 1)`.
+    fn rotated(poly: &[i64], rotation: usize, k: usize) -> i64 {
+        let n = poly.len();
         let i = (k + rotation) % (2 * n);
         if i < n {
-            table[i]
+            poly[i]
         } else {
-            table[i - n].wrapping_neg()
+            -poly[i - n]
         }
     }
 
-    /// The position blind rotation ends up using for `phase`, given a rounding
-    /// error of `noise` positions. The centred modulus switch of tfhe-rs takes
-    /// off half a position before rounding to nearest, i.e. it floors.
-    fn switched(layout: &Layout, phase: u64, noise: f64) -> usize {
-        let exact = phase as f64 / layout.position() as f64;
-        (exact + noise)
-            .floor()
-            .rem_euclid(2.0 * layout.polynomial_size as f64) as usize
-    }
-
     #[test]
-    fn default_ring_fits_the_table() {
-        let layout = Layout::new(2048);
-        assert_eq!(layout.box_width, 40);
-        assert!(BOXES * layout.box_width <= layout.polynomial_size);
-    }
-
-    #[test]
-    fn one_rotation_yields_all_26_contributions() {
-        for n in [2048, 4096] {
-            let layout = Layout::new(n);
-            let delta = score_delta(100);
-            let table = layout.score_table(delta);
-            let half = layout.box_width as f64 / 2.0;
-            for letter in 0..ALPHABET as u8 {
-                // Any rounding error short of half a box must be harmless.
-                for noise in [-half, -half / 2.0, 0.0, half / 2.0, half - 0.01] {
-                    let rotation = switched(&layout, layout.letter_phase(letter), noise);
-                    for shift in 0..ALPHABET {
-                        let w = WEIGHTS[(letter as usize + ALPHABET - shift) % ALPHABET];
-                        assert_eq!(
-                            rotated(&table, rotation, layout.score_index(shift)),
-                            w as u64 * delta,
-                            "letter {letter}, shift {shift}, noise {noise}"
-                        );
-                    }
-                }
+    fn thermometers_rank_positions_with_ties_to_the_lower_index() {
+        // The argmax, with integers standing in for ciphertexts: thermometer
+        // of each position, shifted sums, one read per contestant.
+        let n = 256;
+        let ones = vec![1i64; n];
+        let cases: [&[usize]; 4] = [
+            &[10, 200, 37, 37, 199, 0, 255],
+            &[5, 5, 5, 5],
+            &[0, 1, 2, 3, 4, 5],
+            &[250, 3, 250, 100, 250],
+        ];
+        for positions in cases {
+            let thermometers: Vec<Vec<i64>> = positions
+                .iter()
+                .map(|&phi| (0..n).map(|k| rotated(&ones, phi, k)).collect())
+                .collect();
+            let mut winners = 0;
+            for (s, &phi) in positions.iter().enumerate() {
+                // Σ_{t>s} T_t + X^(−1) · Σ_{t<s} T_t, read at N − 1 − φ_s.
+                let read = n - 1 - phi;
+                let tally: i64 = (0..positions.len())
+                    .filter(|&t| t != s)
+                    .map(|t| rotated(&thermometers[t], (t < s) as usize, read))
+                    .sum();
+                let beaten = (0..positions.len())
+                    .filter(|&t| t != s)
+                    .filter(|&t| phi > positions[t] || (phi == positions[t] && s < t))
+                    .count() as i64;
+                let others = positions.len() as i64 - 1;
+                assert_eq!(tally, 2 * beaten - others, "{positions:?}, contestant {s}");
+                winners += (beaten == others) as usize;
             }
-        }
-    }
-
-    #[test]
-    fn anti_letters_cancel_letters() {
-        let layout = Layout::new(2048);
-        let table = layout.score_table(score_delta(7));
-        for letter in 0..ALPHABET as u8 {
-            let plus = switched(&layout, layout.letter_phase(letter), 3.3);
-            let minus = switched(&layout, layout.anti_letter_phase(letter), -7.1);
-            for shift in 0..ALPHABET {
-                let k = layout.score_index(shift);
-                assert_eq!(
-                    rotated(&table, plus, k).wrapping_add(rotated(&table, minus, k)),
-                    0
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn extreme_score_gaps_do_not_wrap() {
-        for slots in [1, 2, 63, 64, 1000, 4096] {
-            let extreme = (slots as u64 * MAX_WEIGHT as u64) * score_delta(slots);
-            assert!(extreme <= (1 << 63) - (1 << 59));
-            // …and the scale wastes less than one part in a thousand of that.
-            assert!(extreme as f64 >= ((1u64 << 63) - (1u64 << 59)) as f64 * 0.999);
+            assert_eq!(winners, 1, "{positions:?}");
         }
     }
 

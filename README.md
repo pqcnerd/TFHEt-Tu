@@ -13,11 +13,14 @@ Built in stages:
 
 - [x] **0 — the cipher and the analysis, in the clear.** `caesar` and `scoring`
       are the reference the encrypted circuit has to agree with.
-- [x] **1 — blind scoring.** Encrypted letters in, encrypted scores out: one
-      blind rotation per letter, read at 26 coefficients instead of one.
-- [x] **2 — blind argmax.** Encrypted scores in, encrypted key out: a
-      round-robin tournament of sign bootstraps, two deep.
-- [ ] 3 — padding, so the server does not learn the message length either.
+- [x] **1 — blind scoring.** Encrypted letters in, encrypted scores out.
+- [x] **2 — blind argmax.** Encrypted scores in, encrypted key out.
+- [x] **3 — make it fast.** First version: one bootstrap per letter and a
+      350-bootstrap tournament, 1.7 s for a thousand letters. Now: letters
+      arrive one-hot in the coefficients of ring ciphertexts, so scoring is
+      linear and takes a millisecond, and the argmax ranks the scores with 77
+      blind rotations. About 0.12 s whatever the length, and the server no
+      longer learns the length either.
 - [ ] 4 — the actual server and a client CLI.
 
 ## The analysis
@@ -33,5 +36,6 @@ the text most likely to be English.
 ## Building
 
     cargo test
+    cargo run --release --example bench
 
 Needs the Rust toolchain pinned in `rust-toolchain.toml`.

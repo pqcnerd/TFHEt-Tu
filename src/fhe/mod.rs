@@ -10,27 +10,26 @@ pub mod layout;
 pub mod params;
 pub mod server;
 
-pub use client::{ClientKey, Slot};
+pub use client::ClientKey;
 pub use params::Params;
 pub use server::{
     EncryptedKey, EncryptedLetters, EncryptedScores, EvaluationKey, SeededEvaluationKey,
 };
 
-/// Most ciphertexts the server will sum in one request.
+/// Most ciphertexts the server accepts in one request.
 ///
-/// Every blind rotation adds independent noise to the score vector, so the
-/// noise of a score grows like `√slots` while the torus value of one score
-/// unit shrinks like `1/slots`. A thousand letters is already far more than
-/// frequency analysis needs.
-pub const MAX_SLOTS: usize = 1024;
+/// With the default parameters that is just under five thousand letters, far
+/// more than frequency analysis needs. The cost to the server barely depends
+/// on it; the limit only bounds the size of an upload.
+pub const MAX_CIPHERTEXTS: usize = 64;
 
 /// Why a request was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The upload contained no ciphertexts.
     Empty,
-    /// The upload contained more than [`MAX_SLOTS`] ciphertexts.
-    TooLong { slots: usize },
+    /// The upload contained more than [`MAX_CIPHERTEXTS`] ciphertexts.
+    TooLong { ciphertexts: usize },
     /// Something has the wrong shape for the agreed parameters.
     Malformed(&'static str),
 }
@@ -39,9 +38,10 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Empty => write!(f, "no ciphertexts to analyse"),
-            Error::TooLong { slots } => {
-                write!(f, "{slots} ciphertexts exceeds the limit of {MAX_SLOTS}")
-            }
+            Error::TooLong { ciphertexts } => write!(
+                f,
+                "{ciphertexts} ciphertexts exceeds the limit of {MAX_CIPHERTEXTS}"
+            ),
             Error::Malformed(what) => write!(f, "malformed input: {what}"),
         }
     }

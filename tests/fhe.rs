@@ -5,8 +5,8 @@
 use std::sync::LazyLock;
 
 use et_tu::caesar::{self, ALPHABET};
-use et_tu::fhe::layout::score_delta;
-use et_tu::fhe::{ClientKey, Error, EvaluationKey, Params, Slot, MAX_SLOTS};
+use et_tu::fhe::layout::Layout;
+use et_tu::fhe::{ClientKey, Error, EvaluationKey, Params, MAX_CIPHERTEXTS};
 use et_tu::{sample, scoring};
 
 struct Keys {
@@ -23,127 +23,139 @@ static KEYS: LazyLock<Keys> = LazyLock::new(|| {
     Keys { client, server }
 });
 
-/// Signed distance between two torus elements, as a fraction of a turn.
-fn torus_distance(a: u64, b: u64) -> f64 {
-    a.wrapping_sub(b) as i64 as f64 / 2f64.powi(64)
+fn layout() -> Layout {
+    Layout::new(Params::DEFAULT.polynomial_size.0)
+}
+
+/// Encrypt, crack blind, decrypt.
+fn crack_blind(letters: &[u8]) -> u8 {
+    let answer = KEYS
+        .server
+        .crack(&KEYS.client.encrypt_letters(letters))
+        .unwrap();
+    KEYS.client.decrypt_key(&answer)
 }
 
 #[test]
-fn short_inputs_score_exactly() {
-    // With a dozen letters one score unit is far above the noise, so the
-    // decrypted scores must equal the reference exactly. Between them the
-    // inputs use every letter of the alphabet.
-    for text in [
-        "abcdefghijklm",
-        "nopqrstuvwxyz",
-        "ettubrute",
-        "zzzzzzzz",
-        "e",
-    ] {
-        let letters = caesar::letters(text);
-        let encrypted = KEYS.client.encrypt_letters(&letters);
-        let scores = KEYS.server.blind_scores(&encrypted).unwrap();
-        assert_eq!(scores.slots, letters.len());
-        let expected = scoring::scores(&letters).map(|s| s as i64);
-        assert_eq!(KEYS.client.decrypt_scores(&scores), expected, "{text}");
+fn scores_match_the_reference_exactly() {
+    // Scoring is linear, so its noise is a few bits above fresh encryption
+    // noise and nowhere near one score unit, however long the text.
+    let oration = caesar::letters(&caesar::encrypt(sample::ANTONY, 3));
+    let inputs: Vec<Vec<u8>> = vec![
+        caesar::letters("abcdefghijklmnopqrstuvwxyz"),
+        caesar::letters("e"),
+        vec![25; 78],
+        vec![0; 79],
+        oration[..500].to_vec(),
+        oration.clone(),
+    ];
+    for letters in inputs {
+        let scores = KEYS
+            .server
+            .blind_scores(&KEYS.client.encrypt_letters(&letters))
+            .unwrap();
+        assert_eq!(
+            KEYS.client.decrypt_scores(&scores, letters.len()),
+            scoring::scores(&letters),
+            "{} letters",
+            letters.len()
+        );
     }
 }
 
 #[test]
-fn long_inputs_score_within_noise() {
-    let ciphertext = caesar::encrypt(sample::ANTONY, 3);
-    let letters = &caesar::letters(&ciphertext)[..500];
-    let scores = KEYS
-        .server
-        .blind_scores(&KEYS.client.encrypt_letters(letters))
-        .unwrap();
+fn score_noise_is_negligible() {
+    let letters = caesar::letters(&caesar::encrypt(sample::ANTONY, 3));
+    let encrypted = KEYS
+        .client
+        .encrypt_letters_padded(&letters, MAX_CIPHERTEXTS);
+    let scores = KEYS.server.blind_scores(&encrypted).unwrap();
 
-    let delta = score_delta(letters.len());
-    let expected = scoring::scores(letters);
+    let delta = layout().score_delta(letters.len());
+    let expected = scoring::scores(&letters);
     let phases = KEYS.client.decrypt_score_phases(&scores);
-    let errors: Vec<f64> = (0..ALPHABET)
-        .map(|s| torus_distance(phases[s], expected[s].wrapping_mul(delta)))
-        .collect();
-    let rms = (errors.iter().map(|e| e * e).sum::<f64>() / ALPHABET as f64).sqrt();
-    let per_rotation = rms / (letters.len() as f64).sqrt();
-    println!(
-        "score noise over {} letters: 2^{:.2} of a turn ({:.2} score units); \
-         2^{:.2} per blind rotation",
-        letters.len(),
-        rms.log2(),
-        rms * 2f64.powi(64) / delta as f64,
-        per_rotation.log2(),
-    );
-    // The noise of one blind rotation is about 2^-14.5 of a turn for these
-    // parameters. Leave a factor of two for the estimate being rough.
-    assert!(
-        per_rotation < 2f64.powf(-13.5),
-        "2^{:.2}",
-        per_rotation.log2()
-    );
-
-    // Noise or not, the right key is far ahead of every other.
-    let decrypted = KEYS.client.decrypt_scores(&scores).map(|s| s.max(0) as u64);
-    assert_eq!(scoring::best_shift(&decrypted), 3);
-}
-
-#[test]
-fn anti_letters_cancel_letters() {
-    let letters = caesar::letters("caesar");
-    let mut slots: Vec<Slot> = letters.iter().map(|&l| Slot::Letter(l)).collect();
-    for l in [0u8, 4, 25, 16] {
-        slots.push(Slot::Letter(l));
-        slots.push(Slot::Anti(l));
-    }
-    let scores = KEYS
-        .server
-        .blind_scores(&KEYS.client.encrypt_slots(&slots))
+    let worst = (0..ALPHABET)
+        .map(|s| {
+            let exact = layout().guard() + expected[s] * delta;
+            (phases[s].wrapping_sub(exact) as i64).unsigned_abs()
+        })
+        .max()
         .unwrap();
-    assert_eq!(scores.slots, slots.len());
-    let expected = scoring::scores(&letters).map(|s| s as i64);
-    assert_eq!(KEYS.client.decrypt_scores(&scores), expected);
+    println!(
+        "worst score error over {MAX_CIPHERTEXTS} ciphertexts: 2^{:.1} of a turn, \
+         {:.1e} score units, 2^{:.1} positions",
+        (worst as f64).log2() - 64.0,
+        worst as f64 / delta as f64,
+        (worst as f64 / layout().position() as f64).log2(),
+    );
+    // A thousandth of a position is invisible to the argmax.
+    assert!(worst < layout().position() / 1000);
 }
 
 #[test]
-fn refuses_empty_and_oversized_uploads() {
-    let empty = KEYS.client.encrypt_letters(&[]);
-    assert_eq!(KEYS.server.blind_scores(&empty).err(), Some(Error::Empty));
+fn padding_does_not_change_the_scores() {
+    let letters = caesar::letters("caesar");
+    for ciphertexts in [1, 2, 7, MAX_CIPHERTEXTS] {
+        let encrypted = KEYS.client.encrypt_letters_padded(&letters, ciphertexts);
+        assert_eq!(encrypted.list.glwe_ciphertext_count().0, ciphertexts);
+        let scores = KEYS.server.blind_scores(&encrypted).unwrap();
+        assert_eq!(
+            KEYS.client.decrypt_scores(&scores, letters.len()),
+            scoring::scores(&letters)
+        );
+    }
+}
 
-    let too_long = KEYS.client.encrypt_letters(&vec![0; MAX_SLOTS + 1]);
+#[test]
+fn refuses_oversized_uploads() {
+    // The client API cannot build one, so stitch it together by hand.
+    use tfhe::core_crypto::prelude::*;
+    let p = Params::DEFAULT;
+    let mut encrypted = KEYS.client.encrypt_letters(&[4]);
+    encrypted.list = SeededGlweCiphertextList::new(
+        0u64,
+        p.glwe_dimension.to_glwe_size(),
+        p.polynomial_size,
+        GlweCiphertextCount(MAX_CIPHERTEXTS + 1),
+        encrypted.list.compression_seed(),
+        p.modulus(),
+    );
     assert_eq!(
-        KEYS.server.blind_scores(&too_long).err(),
+        KEYS.server.crack(&encrypted).err(),
         Some(Error::TooLong {
-            slots: MAX_SLOTS + 1
+            ciphertexts: MAX_CIPHERTEXTS + 1
         })
     );
+
+    encrypted.list = SeededGlweCiphertextList::new(
+        0u64,
+        p.glwe_dimension.to_glwe_size(),
+        p.polynomial_size,
+        GlweCiphertextCount(0),
+        encrypted.list.compression_seed(),
+        p.modulus(),
+    );
+    assert_eq!(KEYS.server.crack(&encrypted).err(), Some(Error::Empty));
 }
 
 #[test]
-fn cracks_the_oration_blind() {
-    for key in [0u8, 3, 13, 25] {
-        let ciphertext = caesar::encrypt(sample::ANTONY, key);
-        let letters = &caesar::letters(&ciphertext)[..300];
-        let answer = KEYS
-            .server
-            .crack(&KEYS.client.encrypt_letters(letters))
-            .unwrap();
-        assert_eq!(KEYS.client.decrypt_key(&answer), key);
+fn cracks_every_shift_of_the_oration_blind() {
+    let plain = caesar::letters(sample::ANTONY);
+    for key in 0..ALPHABET as u8 {
+        let letters: Vec<u8> = plain[..300].iter().map(|l| (l + key) % 26).collect();
+        assert_eq!(crack_blind(&letters), key);
     }
 }
 
 #[test]
 fn cracks_a_full_upload_blind() {
     let key = 17;
-    let ciphertext = caesar::encrypt(sample::ANTONY, key);
-    let letters = &caesar::letters(&ciphertext)[..MAX_SLOTS];
-    let encrypted = KEYS.client.encrypt_letters(letters);
-    let start = std::time::Instant::now();
-    let answer = KEYS.server.crack(&encrypted).unwrap();
-    println!(
-        "cracked {MAX_SLOTS} encrypted letters in {:.2?}",
-        start.elapsed()
-    );
-    assert_eq!(KEYS.client.decrypt_key(&answer), key);
+    let mut letters = caesar::letters(&caesar::encrypt(sample::ANTONY, key));
+    while letters.len() < KEYS.client.max_letters() {
+        letters.extend_from_within(..);
+    }
+    letters.truncate(KEYS.client.max_letters());
+    assert_eq!(crack_blind(&letters), key);
 }
 
 #[test]
@@ -154,18 +166,15 @@ fn agrees_with_the_reference_on_single_lines() {
     // name the same shift — whether or not that shift is the true key.
     let mut clear = 0;
     let mut correct = 0;
+    let mut agree = 0;
     let lines: Vec<&str> = sample::ANTONY.lines().collect();
     for (i, line) in lines.iter().enumerate() {
         let key = (i * 7 % ALPHABET) as u8;
         let letters = caesar::letters(&caesar::encrypt(line, key));
         let reference = scoring::scores(&letters);
-        let blind = KEYS.client.decrypt_key(
-            &KEYS
-                .server
-                .crack(&KEYS.client.encrypt_letters(&letters))
-                .unwrap(),
-        );
+        let blind = crack_blind(&letters);
         correct += (blind == key) as usize;
+        agree += (blind == scoring::best_shift(&reference)) as usize;
 
         // "Clear" means a gap of 5% of the worst-case score range, a few
         // times what the encrypted comparison can resolve.
@@ -176,7 +185,8 @@ fn agrees_with_the_reference_on_single_lines() {
         }
     }
     println!(
-        "{} lines: {clear} with a clear winner, {correct} cracked blind",
+        "{} lines: {clear} with a clear winner, {agree} agree with the reference, \
+         {correct} cracked blind",
         lines.len()
     );
     assert!(clear * 2 > lines.len());
@@ -184,30 +194,27 @@ fn agrees_with_the_reference_on_single_lines() {
 }
 
 #[test]
-fn extreme_inputs_do_not_wrap() {
-    // A text of one repeated letter drives score gaps to the worst case the
-    // scale was chosen for. 'e' is the best-scoring letter, so the analysis
-    // must conclude the text was not shifted at all, and for 'z' that the
-    // shift was z − e = 21.
+fn extreme_inputs_stay_in_range() {
+    // A text of one repeated letter drives scores to both ends of the range
+    // the scale was chosen for. 'e' is the best-scoring letter, so the
+    // analysis must conclude the text was not shifted at all, and for 'z'
+    // that the shift was z − e = 21.
     for (letter, expected) in [(4u8, 0u8), (25, 21), (0, 22)] {
-        let letters = vec![letter; 200];
-        let answer = KEYS
-            .server
-            .crack(&KEYS.client.encrypt_letters(&letters))
-            .unwrap();
-        assert_eq!(scoring::crack(&letters), expected);
-        assert_eq!(KEYS.client.decrypt_key(&answer), expected);
+        for len in [1, 200, 4992] {
+            let letters = vec![letter; len];
+            assert_eq!(scoring::crack(&letters), expected);
+            assert_eq!(crack_blind(&letters), expected, "{len} × letter {letter}");
+        }
     }
 }
 
 #[test]
-fn a_dead_heat_still_decodes() {
-    // A letter and its anti-letter leave every score at zero. There is no
-    // winner to find; the answer just has to be a well-formed key.
-    let slots = [Slot::Letter(7), Slot::Anti(7)];
-    let answer = KEYS
-        .server
-        .crack(&KEYS.client.encrypt_slots(&slots))
-        .unwrap();
-    assert!((KEYS.client.decrypt_key(&answer) as usize) < ALPHABET);
+fn a_dead_heat_still_names_one_shift() {
+    // With nothing to go on every score is equal. Equal scores are still
+    // different ciphertexts and round to slightly different positions, so
+    // which shift comes out is a toss-up — but the tournament is a strict
+    // total order on those positions, so exactly one does.
+    for _ in 0..4 {
+        assert!((crack_blind(&[]) as usize) < ALPHABET);
+    }
 }

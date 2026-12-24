@@ -1,12 +1,17 @@
 //! The server: frequency analysis on letters it cannot read.
+//!
+//! Two stages. [`blind_scores`](EvaluationKey::blind_scores) is linear and
+//! costs next to nothing. [`blind_argmax`](EvaluationKey::blind_argmax) is the
+//! only place a bootstrap happens: 77 blind rotations in three layers.
 
 use rayon::prelude::*;
 use tfhe::core_crypto::fft_impl::fft64::math::fft::Fft;
 use tfhe::core_crypto::prelude::*;
 
-use super::layout::{key_half_step, score_delta, Layout, WIN};
-use super::{Error, Params, MAX_SLOTS};
+use super::layout::{key_half_step, Layout, WIN};
+use super::{Error, Params, MAX_CIPHERTEXTS};
 use crate::caesar::ALPHABET;
+use crate::scoring::WEIGHTS;
 
 /// The evaluation key as it travels: masks replaced by a CSPRNG seed.
 pub struct SeededEvaluationKey {
@@ -22,17 +27,16 @@ pub struct EvaluationKey {
     ksk: LweKeyswitchKeyOwned<u64>,
 }
 
-/// A Caesar ciphertext, encrypted letter by letter under the small LWE key.
+/// A Caesar ciphertext: its letters one-hot encoded into the coefficients of
+/// ring ciphertexts. See [`layout`](super::layout).
 pub struct EncryptedLetters {
-    pub list: SeededLweCiphertextListOwned<u64>,
+    pub list: SeededGlweCiphertextListOwned<u64>,
 }
 
-/// All 26 scores, as coefficients of a single GLWE ciphertext.
+/// The 26 scores, one LWE ciphertext each under the big key, as phases on the
+/// upper half-turn.
 pub struct EncryptedScores {
-    /// `Σ_i T · X^(−c_i)`; coefficient [`Layout::score_index`]`(s)` holds `S(s)`.
-    pub sum: GlweCiphertextOwned<u64>,
-    /// How many ciphertexts were summed, which fixes the score scale.
-    pub slots: usize,
+    pub scores: Vec<LweCiphertextOwned<u64>>,
 }
 
 /// The most likely shift, as an element of `Z_26` on the torus, encrypted
@@ -92,197 +96,236 @@ impl EvaluationKey {
         Layout::new(self.params.polynomial_size.0)
     }
 
-    /// Blind-rotate `table` by the phase of `input` (a ciphertext under the
-    /// small key), giving a GLWE encryption of `table · X^(−φ̃)`.
-    fn blind_rotate(
-        &self,
-        input: LweCiphertextView<'_, u64>,
-        table: &[u64],
-        scratch: &mut Scratch,
-    ) -> GlweCiphertextOwned<u64> {
+    fn new_glwe(&self) -> GlweCiphertextOwned<u64> {
         let p = &self.params;
-        // A trivial GLWE encryption of the table: zero mask, table as body.
-        let mut acc = GlweCiphertext::new(
+        GlweCiphertext::new(
             0u64,
             p.glwe_dimension.to_glwe_size(),
             p.polynomial_size,
             p.modulus(),
-        );
-        acc.get_mut_body().as_mut().copy_from_slice(table);
-
-        // Round the phase to one of 2N positions. For a binary key the
-        // expected rounding error is known to the server and can be removed
-        // up front, which halves the variance of what is left.
-        let switched = lwe_ciphertext_centered_binary_modulus_switch::<u64, usize, _>(
-            input,
-            p.polynomial_size.to_blind_rotation_input_modulus_log(),
-        );
-        blind_rotate_assign_mem_optimized(
-            &switched,
-            &mut acc,
-            &self.bsk,
-            scratch.fft.as_view(),
-            scratch.buffers.stack(),
-        );
-        acc
+        )
     }
 
-    /// Stage one: turn encrypted letters into encrypted scores.
+    fn new_big_lwe(&self) -> LweCiphertextOwned<u64> {
+        LweCiphertext::new(0u64, self.params.big_lwe_size(), self.params.modulus())
+    }
+
+    /// Stage one: encrypted letters in, encrypted scores out. All linear.
     ///
-    /// One blind rotation of the score table per letter, then a sum. No
-    /// histogram is ever built; the rotated table *is* the letter's row of
-    /// score contributions.
+    /// 1. Add the ciphertexts. Slot `j` now counts, per letter, how many of
+    ///    them had that letter in slot `j`.
+    /// 2. Fold the slots together: `H(c) = Σ_j coefficient(26·j + c)`, by
+    ///    sample-extracting those coefficients and adding. That is the
+    ///    histogram, as 26 LWE ciphertexts.
+    /// 3. Correlate with the weight table: `S(s) = Σ_c w[(c − s) mod 26]·H(c)`.
+    ///
+    /// The result is each score scaled by the client's `δ` and lifted by the
+    /// guard band, so it sits on the upper half-turn ready for the argmax.
     pub fn blind_scores(&self, letters: &EncryptedLetters) -> Result<EncryptedScores, Error> {
         let p = &self.params;
+        let layout = self.layout();
         let list = &letters.list;
-        if list.lwe_size() != p.small_lwe_size() || list.ciphertext_modulus() != p.modulus() {
+        if list.glwe_size() != p.glwe_dimension.to_glwe_size()
+            || list.polynomial_size() != p.polynomial_size
+            || list.ciphertext_modulus() != p.modulus()
+        {
             return Err(Error::Malformed("letter ciphertexts"));
         }
-        let slots = list.lwe_ciphertext_count().0;
-        match slots {
+        match list.glwe_ciphertext_count().0 {
             0 => return Err(Error::Empty),
-            s if s > MAX_SLOTS => return Err(Error::TooLong { slots }),
+            n if n > MAX_CIPHERTEXTS => return Err(Error::TooLong { ciphertexts: n }),
             _ => {}
         }
 
-        let table = self.layout().score_table(score_delta(slots));
-        let expanded = list.clone().par_decompress_into_lwe_ciphertext_list();
-        let zero = || {
-            GlweCiphertext::new(
-                0u64,
-                p.glwe_dimension.to_glwe_size(),
-                p.polynomial_size,
-                p.modulus(),
-            )
-        };
+        let expanded = list.clone().decompress_into_glwe_ciphertext_list();
+        let mut total = self.new_glwe();
+        for ct in expanded.as_ref().chunks_exact(total.as_ref().len()) {
+            for (sum, x) in total.as_mut().iter_mut().zip(ct) {
+                *sum = sum.wrapping_add(*x);
+            }
+        }
 
-        let sum = expanded
-            .as_ref()
-            .par_chunks_exact(p.small_lwe_size().0)
-            .map_init(
-                || Scratch::new(p),
-                |scratch, ct| {
-                    let ct = LweCiphertext::from_container(ct, p.modulus());
-                    self.blind_rotate(ct, &table, scratch)
-                },
-            )
-            .reduce(zero, |mut a, b| {
-                glwe_ciphertext_add_assign(&mut a, &b);
-                a
-            });
-
-        Ok(EncryptedScores { sum, slots })
-    }
-
-    /// Bootstrap the sign of a ciphertext under the big key.
-    ///
-    /// The output has phase `+amplitude` if the input phase lies in the upper
-    /// half-turn `[0, 1/2)` and `−amplitude` otherwise. The table is constant,
-    /// and a constant is exactly what `X^N = −1` wants: no padding bit, no
-    /// wasted half of the torus, and the low bits of the input simply fall
-    /// away in the rounding.
-    fn sign_bootstrap(
-        &self,
-        input: &LweCiphertextOwned<u64>,
-        amplitude: u64,
-        scratch: &mut Scratch,
-    ) -> LweCiphertextOwned<u64> {
-        let p = &self.params;
-        let mut small = LweCiphertext::new(0u64, p.small_lwe_size(), p.modulus());
-        keyswitch_lwe_ciphertext(&self.ksk, input, &mut small);
-
-        scratch.table.fill(amplitude);
-        let table = std::mem::take(&mut scratch.table);
-        let rotated = self.blind_rotate(small.as_view(), &table, scratch);
-        scratch.table = table;
-
-        let mut out = LweCiphertext::new(0u64, p.big_lwe_size(), p.modulus());
-        extract_lwe_sample_from_glwe_ciphertext(&rotated, &mut out, MonomialDegree(0));
-        out
-    }
-
-    /// Stage two: turn encrypted scores into an encryption of the best shift.
-    ///
-    /// A round-robin tournament, two bootstraps deep:
-    ///
-    /// 1. For each of the 325 pairs `s < t`, bootstrap the sign of
-    ///    `S(s) − S(t)`. The result `±WIN` says who won the duel.
-    /// 2. For each shift, add up its 25 duels (negating those it fought as
-    ///    `t`). It is the maximum iff it won them all, iff the tally exceeds
-    ///    24 wins — one more sign bootstrap, whose amplitude is chosen so the
-    ///    output is `s/26` for the winner and `0` for everyone else.
-    ///
-    /// Each duel is counted once and shared by both sides, so at most one
-    /// shift can win all 25. Summing the 26 outputs gives the key.
-    ///
-    /// The comparison is approximate: rounding to 2N positions and the noise
-    /// of the scores blur gaps below a percent or two of the score range.
-    /// Scores that close are a toss-up anyway, and if no shift wins every
-    /// duel the result is 0.
-    pub fn blind_argmax(&self, scores: &EncryptedScores) -> EncryptedKey {
-        let p = &self.params;
-        let layout = self.layout();
-        assert_eq!(scores.sum.polynomial_size(), p.polynomial_size);
-        assert_eq!(scores.sum.glwe_size(), p.glwe_dimension.to_glwe_size());
-
-        // Pull the 26 scores out of the GLWE ciphertext as LWE ciphertexts.
-        let score: Vec<LweCiphertextOwned<u64>> = (0..ALPHABET)
-            .map(|shift| {
-                let mut out = LweCiphertext::new(0u64, p.big_lwe_size(), p.modulus());
-                extract_lwe_sample_from_glwe_ciphertext(
-                    &scores.sum,
-                    &mut out,
-                    MonomialDegree(layout.score_index(shift)),
-                );
-                out
+        let histogram: Vec<LweCiphertextOwned<u64>> = (0..ALPHABET)
+            .into_par_iter()
+            .map(|letter| {
+                let mut count = self.new_big_lwe();
+                let mut coefficient = self.new_big_lwe();
+                for slot in 0..layout.letters_per_ciphertext() {
+                    extract_lwe_sample_from_glwe_ciphertext(
+                        &total,
+                        &mut coefficient,
+                        MonomialDegree(layout.coefficient(slot, letter)),
+                    );
+                    lwe_ciphertext_add_assign(&mut count, &coefficient);
+                }
+                count
             })
             .collect();
 
-        // Round one: every pair duels once.
-        let pairs: Vec<(usize, usize)> = (0..ALPHABET)
-            .flat_map(|s| (s + 1..ALPHABET).map(move |t| (s, t)))
-            .collect();
-        let duels: Vec<LweCiphertextOwned<u64>> = pairs
-            .par_iter()
-            .map_init(
-                || Scratch::new(p),
-                |scratch, &(s, t)| {
-                    let mut gap = score[s].clone();
-                    lwe_ciphertext_sub_assign(&mut gap, &score[t]);
-                    self.sign_bootstrap(&gap, WIN, scratch)
-                },
-            )
-            .collect();
-
-        // Round two: did this shift win all of its duels? Shift 0 would
-        // contribute zero either way, so it needs no bootstrap.
-        let verdicts: Vec<LweCiphertextOwned<u64>> = (1..ALPHABET)
+        let scores = (0..ALPHABET)
             .into_par_iter()
-            .map_init(
-                || Scratch::new(p),
-                |scratch, shift| {
-                    let mut tally = LweCiphertext::new(0u64, p.big_lwe_size(), p.modulus());
-                    for (duel, &(s, t)) in duels.iter().zip(&pairs) {
-                        if s == shift {
-                            lwe_ciphertext_add_assign(&mut tally, duel);
-                        } else if t == shift {
-                            lwe_ciphertext_sub_assign(&mut tally, duel);
+            .map(|shift| {
+                let mut score = self.new_big_lwe();
+                for (letter, count) in histogram.iter().enumerate() {
+                    let weight = WEIGHTS[(letter + ALPHABET - shift) % ALPHABET] as u64;
+                    if weight != 0 {
+                        for (s, h) in score.as_mut().iter_mut().zip(count.as_ref()) {
+                            *s = s.wrapping_add(h.wrapping_mul(weight));
                         }
                     }
-                    let threshold = (ALPHABET as u64 - 2) * WIN;
-                    lwe_ciphertext_plaintext_sub_assign(&mut tally, Plaintext(threshold));
-
-                    let half = key_half_step(shift);
-                    let mut verdict = self.sign_bootstrap(&tally, half, scratch);
-                    lwe_ciphertext_plaintext_add_assign(&mut verdict, Plaintext(half));
-                    verdict
-                },
-            )
+                }
+                lwe_ciphertext_plaintext_add_assign(&mut score, Plaintext(layout.guard()));
+                score
+            })
             .collect();
 
-        let mut key = LweCiphertext::new(0u64, p.big_lwe_size(), p.modulus());
-        for verdict in &verdicts {
-            lwe_ciphertext_add_assign(&mut key, verdict);
+        Ok(EncryptedScores { scores })
+    }
+
+    /// Key-switch a ciphertext under the big key down to the small key and
+    /// round it to one of 2N positions.
+    fn rotation_of(&self, input: &LweCiphertextOwned<u64>) -> Rotation {
+        let p = &self.params;
+        let mut small = LweCiphertext::new(0u64, p.small_lwe_size(), p.modulus());
+        keyswitch_lwe_ciphertext(&self.ksk, input, &mut small);
+        Rotation::of(
+            small.as_view(),
+            p.polynomial_size.to_blind_rotation_input_modulus_log(),
+        )
+    }
+
+    /// Multiply each accumulator by `X^(−φ̃)`, where `φ̃` is the position its
+    /// rotation encrypts. One rotation is a chain of n CMUXes, each against the
+    /// GGSW encryption of one bit of the small key; the rotations are
+    /// independent of each other and run in parallel.
+    ///
+    /// This is where all the time goes. Measured alternatives that did not
+    /// help: walking the 60 MB bootstrapping key in cache-sized blocks shared
+    /// by all threads (the loop is bound by FFT throughput, not memory), and a
+    /// work-stealing queue of partial rotations to keep fast cores from idling
+    /// behind slow ones (within noise of this).
+    fn blind_rotate_all(&self, accs: &mut [GlweCiphertextOwned<u64>], rotations: &[Rotation]) {
+        assert_eq!(accs.len(), rotations.len());
+        accs.par_iter_mut()
+            .zip(rotations)
+            .for_each(|(acc, rotation)| {
+                SCRATCH.with_borrow_mut(|scratch| {
+                    let Scratch { fft, buffers } =
+                        scratch.get_or_insert_with(|| Scratch::new(&self.params));
+                    blind_rotate_assign_mem_optimized(
+                        rotation,
+                        acc,
+                        &self.bsk,
+                        fft.as_view(),
+                        buffers.stack(),
+                    );
+                })
+            });
+    }
+
+    /// The constant polynomial `amplitude · (1 + X + … + X^(N−1))`, trivially
+    /// encrypted.
+    ///
+    /// Blind-rotated by `φ̃`, coefficient `k` becomes `+amplitude` if
+    /// `k + φ̃ < N` and `−amplitude` otherwise (for `φ̃` in the upper half-turn;
+    /// the lower one negates everything). Read as a whole that is a
+    /// thermometer of `φ̃`; read at coefficient 0 it is the sign of the phase.
+    fn constant(&self, amplitude: u64) -> GlweCiphertextOwned<u64> {
+        let mut acc = self.new_glwe();
+        acc.get_mut_body().as_mut().fill(amplitude);
+        acc
+    }
+
+    /// Coefficient 0 of `acc`, as an LWE ciphertext under the big key.
+    fn constant_term(&self, acc: &GlweCiphertextOwned<u64>) -> LweCiphertextOwned<u64> {
+        let mut out = self.new_big_lwe();
+        extract_lwe_sample_from_glwe_ciphertext(acc, &mut out, MonomialDegree(0));
+        out
+    }
+
+    /// Stage two: encrypted scores in, an encryption of the best shift out.
+    ///
+    /// Comparing all 325 pairs of scores directly would take 325 bootstraps.
+    /// Blind rotation does it in 52, because a rotated polynomial can be read
+    /// at a position that is itself encrypted:
+    ///
+    /// 1. **Thermometers.** Blind-rotate a constant by each score. `T_t` is
+    ///    `+WIN` below `N − φ̃_t` and `−WIN` above: score `t` written out in
+    ///    unary, as a ciphertext.
+    /// 2. **Tallies.** Coefficient `N − 1 − φ̃_s` of `T_t` says whether
+    ///    `φ̃_t ≤ φ̃_s`, and of `X^(−1)·T_t` whether `φ̃_t < φ̃_s`. So for each
+    ///    shift `s`, add up the thermometers of all the others — shifted by
+    ///    one position for those with a smaller index, which settles ties —
+    ///    and blind-rotate the *sum* by `N − 1 − φ̃_s`. Coefficient 0 is now
+    ///    `WIN · (wins − losses)` over all 25 opponents at once.
+    /// 3. **Verdicts.** A shift is the maximum iff it won all 25, iff its
+    ///    tally exceeds `24·WIN`. One sign bootstrap each, with the amplitude
+    ///    chosen so the output is `s/26` for the winner and `0` otherwise.
+    ///
+    /// Summing the verdicts gives the key. Both layers of comparison use the
+    /// very same rounded positions `φ̃`, so the comparisons are exact integer
+    /// comparisons with ties going to the smaller shift: a strict total order,
+    /// hence exactly one winner, whatever the input.
+    ///
+    /// What is approximate is the rounding itself. A score lands on one of
+    /// about N positions give or take five, so gaps below a percent or two of
+    /// the full score range are a toss-up.
+    pub fn blind_argmax(&self, scores: &EncryptedScores) -> EncryptedKey {
+        let n = self.params.polynomial_size.0;
+        assert_eq!(scores.scores.len(), ALPHABET);
+
+        // Layer 1.
+        let positions: Vec<Rotation> = scores
+            .scores
+            .par_iter()
+            .map(|score| self.rotation_of(score))
+            .collect();
+        let mut thermometers = vec![self.constant(WIN); ALPHABET];
+        self.blind_rotate_all(&mut thermometers, &positions);
+
+        // Layer 2.
+        let mut sums: Vec<GlweCiphertextOwned<u64>> = (0..ALPHABET)
+            .into_par_iter()
+            .map(|shift| {
+                let mut sum = self.new_glwe();
+                for (other, thermometer) in thermometers.iter().enumerate() {
+                    let polys = sum.as_mut().chunks_exact_mut(n);
+                    let terms = thermometer.as_ref().chunks_exact(n);
+                    match other.cmp(&shift) {
+                        std::cmp::Ordering::Equal => {}
+                        std::cmp::Ordering::Greater => {
+                            polys.zip(terms).for_each(|(a, t)| add_assign(a, t))
+                        }
+                        std::cmp::Ordering::Less => polys
+                            .zip(terms)
+                            .for_each(|(a, t)| add_assign_divided_by_x(a, t)),
+                    }
+                }
+                sum
+            })
+            .collect();
+        let mirrored: Vec<Rotation> = positions.iter().map(Rotation::mirrored).collect();
+        self.blind_rotate_all(&mut sums, &mirrored);
+
+        // Layer 3. Shift 0 would contribute zero either way, so it is skipped.
+        let threshold = (ALPHABET as u64 - 2) * WIN;
+        let tallies: Vec<Rotation> = sums[1..]
+            .par_iter()
+            .map(|sum| {
+                let mut tally = self.constant_term(sum);
+                lwe_ciphertext_plaintext_sub_assign(&mut tally, Plaintext(threshold));
+                self.rotation_of(&tally)
+            })
+            .collect();
+        let mut verdicts: Vec<GlweCiphertextOwned<u64>> = (1..ALPHABET)
+            .map(|shift| self.constant(key_half_step(shift)))
+            .collect();
+        self.blind_rotate_all(&mut verdicts, &tallies);
+
+        let mut key = self.new_big_lwe();
+        for (verdict, shift) in verdicts.iter().zip(1..) {
+            lwe_ciphertext_add_assign(&mut key, &self.constant_term(verdict));
+            lwe_ciphertext_plaintext_add_assign(&mut key, Plaintext(key_half_step(shift)));
         }
         EncryptedKey { ct: key }
     }
@@ -293,12 +336,91 @@ impl EvaluationKey {
     }
 }
 
-/// Per-thread working memory for blind rotation.
+/// `acc += term`, coefficient-wise on the torus.
+fn add_assign(acc: &mut [u64], term: &[u64]) {
+    for (a, t) in acc.iter_mut().zip(term) {
+        *a = a.wrapping_add(*t);
+    }
+}
+
+/// `acc += term · X^(−1)` in `Z[X]/(X^N + 1)`: every coefficient moves down
+/// one place and the constant term comes back at the top, negated.
+fn add_assign_divided_by_x(acc: &mut [u64], term: &[u64]) {
+    let last = acc.len() - 1;
+    add_assign(&mut acc[..last], &term[1..]);
+    acc[last] = acc[last].wrapping_sub(term[0]);
+}
+
+/// A ciphertext under the small key after rounding to `Z_2N`: an encrypted
+/// position `φ̃ = body − ⟨mask, s⟩ mod 2N`, ready to drive a blind rotation.
+///
+/// tfhe-rs normally rounds on the fly inside the bootstrap. Keeping the
+/// rounded ciphertext lets two blind rotations use exactly the same position.
+struct Rotation {
+    mask: Vec<usize>,
+    body: usize,
+    log_modulus: CiphertextModulusLog,
+}
+
+impl Rotation {
+    /// Round `input` to `2^log_modulus` positions.
+    ///
+    /// For a binary key the expected rounding error is a known function of
+    /// the mask, so it is subtracted up front; that halves the variance of
+    /// what remains.
+    fn of(input: LweCiphertextView<'_, u64>, log_modulus: CiphertextModulusLog) -> Self {
+        let switched =
+            lwe_ciphertext_centered_binary_modulus_switch::<u64, usize, _>(input, log_modulus);
+        Self {
+            mask: switched.mask().collect(),
+            body: switched.body(),
+            log_modulus,
+        }
+    }
+
+    /// The position `N − 1 − φ̃`.
+    fn mirrored(&self) -> Self {
+        let turn = 1usize << self.log_modulus.0;
+        let wrap = turn - 1;
+        Self {
+            mask: self
+                .mask
+                .iter()
+                .map(|&a| turn.wrapping_sub(a) & wrap)
+                .collect(),
+            body: (turn / 2 + turn - 1 - (self.body & wrap)) & wrap,
+            log_modulus: self.log_modulus,
+        }
+    }
+}
+
+impl ModulusSwitchedLweCiphertext<usize> for Rotation {
+    fn log_modulus(&self) -> CiphertextModulusLog {
+        self.log_modulus
+    }
+
+    fn lwe_dimension(&self) -> LweDimension {
+        LweDimension(self.mask.len())
+    }
+
+    fn body(&self) -> usize {
+        self.body
+    }
+
+    fn mask(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        self.mask.iter().copied()
+    }
+}
+
+thread_local! {
+    /// Each worker thread keeps its blind-rotation working memory between calls.
+    static SCRATCH: std::cell::RefCell<Option<Scratch>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Working memory for blind rotation.
 struct Scratch {
     fft: Fft,
     buffers: ComputationBuffers,
-    /// Reusable storage for a constant lookup table.
-    table: Vec<u64>,
 }
 
 impl Scratch {
@@ -313,10 +435,6 @@ impl Scratch {
             )
             .unaligned_bytes_required(),
         );
-        Self {
-            fft,
-            buffers,
-            table: vec![0; params.polynomial_size.0],
-        }
+        Self { fft, buffers }
     }
 }

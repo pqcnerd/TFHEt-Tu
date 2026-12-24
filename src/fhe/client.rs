@@ -2,27 +2,19 @@
 
 use tfhe::core_crypto::prelude::*;
 
-use super::layout::{decode_key, score_delta, Layout};
+use super::layout::{decode_key, Layout};
 use super::server::{EncryptedKey, EncryptedLetters, EncryptedScores, SeededEvaluationKey};
-use super::Params;
+use super::{Params, MAX_CIPHERTEXTS};
 use crate::caesar::ALPHABET;
-
-/// One ciphertext of an upload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Slot {
-    /// A letter of the Caesar ciphertext.
-    Letter(u8),
-    /// The negation of a letter; see [`layout`](super::layout). Used as padding.
-    Anti(u8),
-}
 
 /// The client's secret key material.
 pub struct ClientKey {
     params: Params,
-    /// The small LWE key letters are encrypted under.
-    lwe_sk: LweSecretKeyOwned<u64>,
-    /// The GLWE key that blind rotation outputs under.
+    /// The ring key letters are encrypted under, and the answer comes back under.
     glwe_sk: GlweSecretKeyOwned<u64>,
+    /// The small key bootstraps run over. The client never encrypts under it;
+    /// it exists only inside the evaluation key.
+    lwe_sk: LweSecretKeyOwned<u64>,
 }
 
 impl ClientKey {
@@ -39,8 +31,8 @@ impl ClientKey {
         );
         Self {
             params,
-            lwe_sk,
             glwe_sk,
+            lwe_sk,
         }
     }
 
@@ -48,12 +40,21 @@ impl ClientKey {
         &self.params
     }
 
+    fn layout(&self) -> Layout {
+        Layout::new(self.params.polynomial_size.0)
+    }
+
+    /// How many letters fit in the largest upload the server accepts.
+    pub fn max_letters(&self) -> usize {
+        MAX_CIPHERTEXTS * self.layout().letters_per_ciphertext()
+    }
+
     /// The public material the server computes with.
     ///
     /// * a bootstrapping key: GGSW encryptions of each bit of the small LWE key
-    ///   under the GLWE key, which is what lets the server blind-rotate;
-    /// * a key-switching key from the big (flattened GLWE) key back to the
-    ///   small one, so the output of one bootstrap can feed the next.
+    ///   under the ring key, which is what lets the server blind-rotate;
+    /// * a key-switching key from the ring key (read as a flat LWE key) down
+    ///   to the small one, so a ciphertext can enter a bootstrap.
     ///
     /// Both are sent seeded: the uniformly random masks are replaced by the
     /// seed of the CSPRNG that produced them.
@@ -82,43 +83,53 @@ impl ClientKey {
         SeededEvaluationKey { bsk, ksk }
     }
 
-    /// Encrypt the letters of a Caesar ciphertext, one LWE ciphertext each.
+    /// Encrypt the letters of a Caesar ciphertext in as few ring ciphertexts
+    /// as they fit in.
+    ///
+    /// Letters beyond [`max_letters`](Self::max_letters) are left out; the
+    /// analysis has long since converged by then.
     pub fn encrypt_letters(&self, letters: &[u8]) -> EncryptedLetters {
-        let slots: Vec<Slot> = letters.iter().map(|&l| Slot::Letter(l)).collect();
-        self.encrypt_slots(&slots)
+        let per = self.layout().letters_per_ciphertext();
+        self.encrypt_letters_padded(letters, letters.len().div_ceil(per).max(1))
     }
 
-    /// Encrypt an arbitrary sequence of letters and anti-letters.
-    pub fn encrypt_slots(&self, slots: &[Slot]) -> EncryptedLetters {
+    /// Encrypt the letters into exactly `ciphertexts` ring ciphertexts.
+    ///
+    /// Unused slots are zero and indistinguishable from used ones, so the
+    /// upload reveals only that the text has at most this many slots' worth of
+    /// letters.
+    pub fn encrypt_letters_padded(&self, letters: &[u8], ciphertexts: usize) -> EncryptedLetters {
         let p = &self.params;
-        let layout = Layout::new(p.polynomial_size.0);
-        let phases: Vec<u64> = slots
-            .iter()
-            .map(|slot| match *slot {
-                Slot::Letter(l) => layout.letter_phase(l),
-                Slot::Anti(l) => layout.anti_letter_phase(l),
-            })
-            .collect();
+        let layout = self.layout();
+        let per = layout.letters_per_ciphertext();
+        assert!((1..=MAX_CIPHERTEXTS).contains(&ciphertexts));
+        let letters = &letters[..letters.len().min(ciphertexts * per)];
+
+        // One score unit, sized so that this text's scores fill the range.
+        let delta = layout.score_delta(letters.len());
+        let mut plain = Vec::with_capacity(ciphertexts * p.polynomial_size.0);
+        let mut chunks = letters.chunks(per);
+        for _ in 0..ciphertexts {
+            plain.extend(layout.one_hot(chunks.next().unwrap_or(&[]), delta));
+        }
 
         let mut seeder = new_seeder();
         let seeder = seeder.as_mut();
-        let mut list = SeededLweCiphertextList::new(
+        let mut list = SeededGlweCiphertextList::new(
             0u64,
-            p.small_lwe_size(),
-            LweCiphertextCount(slots.len()),
+            p.glwe_dimension.to_glwe_size(),
+            p.polynomial_size,
+            GlweCiphertextCount(ciphertexts),
             seeder.seed().into(),
             p.modulus(),
         );
-        // tfhe-rs refuses to fork its CSPRNG zero ways.
-        if !slots.is_empty() {
-            encrypt_seeded_lwe_ciphertext_list(
-                &self.lwe_sk,
-                &mut list,
-                &PlaintextList::from_container(phases),
-                p.lwe_noise,
-                seeder,
-            );
-        }
+        encrypt_seeded_glwe_ciphertext_list(
+            &self.glwe_sk,
+            &mut list,
+            &PlaintextList::from_container(plain),
+            p.glwe_noise,
+            seeder,
+        );
         EncryptedLetters { list }
     }
 
@@ -134,20 +145,16 @@ impl ClientKey {
     /// the key comes back. It exists so tests can check the blind computation
     /// against the plaintext one and measure its noise.
     pub fn decrypt_score_phases(&self, scores: &EncryptedScores) -> [u64; ALPHABET] {
-        let layout = Layout::new(self.params.polynomial_size.0);
-        let mut plain = PlaintextList::new(0u64, PlaintextCount(self.params.polynomial_size.0));
-        decrypt_glwe_ciphertext(&self.glwe_sk, &scores.sum, &mut plain);
-        std::array::from_fn(|shift| plain.as_ref()[layout.score_index(shift)])
+        let big_sk = self.glwe_sk.as_lwe_secret_key();
+        std::array::from_fn(|shift| decrypt_lwe_ciphertext(&big_sk, &scores.scores[shift]).0)
     }
 
-    /// Decrypt the 26 scores, rounded to whole score units.
-    pub fn decrypt_scores(&self, scores: &EncryptedScores) -> [i64; ALPHABET] {
-        let delta = score_delta(scores.slots) as i128;
-        self.decrypt_score_phases(scores).map(|phase| {
-            // Scores are small and non-negative, but noise can push a phase
-            // just below zero, so decode as a signed torus element.
-            let signed = phase as i64 as i128;
-            ((signed + delta / 2).div_euclid(delta)) as i64
-        })
+    /// Decrypt the 26 scores of a text of `letters` letters, rounded to whole
+    /// score units.
+    pub fn decrypt_scores(&self, scores: &EncryptedScores, letters: usize) -> [u64; ALPHABET] {
+        let layout = self.layout();
+        let delta = layout.score_delta(letters);
+        self.decrypt_score_phases(scores)
+            .map(|phase| (phase.wrapping_sub(layout.guard()).wrapping_add(delta / 2)) / delta)
     }
 }
