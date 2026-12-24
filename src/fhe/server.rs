@@ -4,8 +4,9 @@ use rayon::prelude::*;
 use tfhe::core_crypto::fft_impl::fft64::math::fft::Fft;
 use tfhe::core_crypto::prelude::*;
 
-use super::layout::{score_delta, Layout};
+use super::layout::{key_half_step, score_delta, Layout, WIN};
 use super::{Error, Params, MAX_SLOTS};
+use crate::caesar::ALPHABET;
 
 /// The evaluation key as it travels: masks replaced by a CSPRNG seed.
 pub struct SeededEvaluationKey {
@@ -18,7 +19,6 @@ pub struct SeededEvaluationKey {
 pub struct EvaluationKey {
     params: Params,
     bsk: FourierLweBootstrapKeyOwned,
-    #[allow(dead_code)] // used from the next stage on
     ksk: LweKeyswitchKeyOwned<u64>,
 }
 
@@ -33,6 +33,12 @@ pub struct EncryptedScores {
     pub sum: GlweCiphertextOwned<u64>,
     /// How many ciphertexts were summed, which fixes the score scale.
     pub slots: usize,
+}
+
+/// The most likely shift, as an element of `Z_26` on the torus, encrypted
+/// under the big LWE key.
+pub struct EncryptedKey {
+    pub ct: LweCiphertextOwned<u64>,
 }
 
 impl SeededEvaluationKey {
@@ -167,12 +173,132 @@ impl EvaluationKey {
 
         Ok(EncryptedScores { sum, slots })
     }
+
+    /// Bootstrap the sign of a ciphertext under the big key.
+    ///
+    /// The output has phase `+amplitude` if the input phase lies in the upper
+    /// half-turn `[0, 1/2)` and `−amplitude` otherwise. The table is constant,
+    /// and a constant is exactly what `X^N = −1` wants: no padding bit, no
+    /// wasted half of the torus, and the low bits of the input simply fall
+    /// away in the rounding.
+    fn sign_bootstrap(
+        &self,
+        input: &LweCiphertextOwned<u64>,
+        amplitude: u64,
+        scratch: &mut Scratch,
+    ) -> LweCiphertextOwned<u64> {
+        let p = &self.params;
+        let mut small = LweCiphertext::new(0u64, p.small_lwe_size(), p.modulus());
+        keyswitch_lwe_ciphertext(&self.ksk, input, &mut small);
+
+        scratch.table.fill(amplitude);
+        let table = std::mem::take(&mut scratch.table);
+        let rotated = self.blind_rotate(small.as_view(), &table, scratch);
+        scratch.table = table;
+
+        let mut out = LweCiphertext::new(0u64, p.big_lwe_size(), p.modulus());
+        extract_lwe_sample_from_glwe_ciphertext(&rotated, &mut out, MonomialDegree(0));
+        out
+    }
+
+    /// Stage two: turn encrypted scores into an encryption of the best shift.
+    ///
+    /// A round-robin tournament, two bootstraps deep:
+    ///
+    /// 1. For each of the 325 pairs `s < t`, bootstrap the sign of
+    ///    `S(s) − S(t)`. The result `±WIN` says who won the duel.
+    /// 2. For each shift, add up its 25 duels (negating those it fought as
+    ///    `t`). It is the maximum iff it won them all, iff the tally exceeds
+    ///    24 wins — one more sign bootstrap, whose amplitude is chosen so the
+    ///    output is `s/26` for the winner and `0` for everyone else.
+    ///
+    /// Each duel is counted once and shared by both sides, so at most one
+    /// shift can win all 25. Summing the 26 outputs gives the key.
+    ///
+    /// The comparison is approximate: rounding to 2N positions and the noise
+    /// of the scores blur gaps below a percent or two of the score range.
+    /// Scores that close are a toss-up anyway, and if no shift wins every
+    /// duel the result is 0.
+    pub fn blind_argmax(&self, scores: &EncryptedScores) -> EncryptedKey {
+        let p = &self.params;
+        let layout = self.layout();
+        assert_eq!(scores.sum.polynomial_size(), p.polynomial_size);
+        assert_eq!(scores.sum.glwe_size(), p.glwe_dimension.to_glwe_size());
+
+        // Pull the 26 scores out of the GLWE ciphertext as LWE ciphertexts.
+        let score: Vec<LweCiphertextOwned<u64>> = (0..ALPHABET)
+            .map(|shift| {
+                let mut out = LweCiphertext::new(0u64, p.big_lwe_size(), p.modulus());
+                extract_lwe_sample_from_glwe_ciphertext(
+                    &scores.sum,
+                    &mut out,
+                    MonomialDegree(layout.score_index(shift)),
+                );
+                out
+            })
+            .collect();
+
+        // Round one: every pair duels once.
+        let pairs: Vec<(usize, usize)> = (0..ALPHABET)
+            .flat_map(|s| (s + 1..ALPHABET).map(move |t| (s, t)))
+            .collect();
+        let duels: Vec<LweCiphertextOwned<u64>> = pairs
+            .par_iter()
+            .map_init(
+                || Scratch::new(p),
+                |scratch, &(s, t)| {
+                    let mut gap = score[s].clone();
+                    lwe_ciphertext_sub_assign(&mut gap, &score[t]);
+                    self.sign_bootstrap(&gap, WIN, scratch)
+                },
+            )
+            .collect();
+
+        // Round two: did this shift win all of its duels? Shift 0 would
+        // contribute zero either way, so it needs no bootstrap.
+        let verdicts: Vec<LweCiphertextOwned<u64>> = (1..ALPHABET)
+            .into_par_iter()
+            .map_init(
+                || Scratch::new(p),
+                |scratch, shift| {
+                    let mut tally = LweCiphertext::new(0u64, p.big_lwe_size(), p.modulus());
+                    for (duel, &(s, t)) in duels.iter().zip(&pairs) {
+                        if s == shift {
+                            lwe_ciphertext_add_assign(&mut tally, duel);
+                        } else if t == shift {
+                            lwe_ciphertext_sub_assign(&mut tally, duel);
+                        }
+                    }
+                    let threshold = (ALPHABET as u64 - 2) * WIN;
+                    lwe_ciphertext_plaintext_sub_assign(&mut tally, Plaintext(threshold));
+
+                    let half = key_half_step(shift);
+                    let mut verdict = self.sign_bootstrap(&tally, half, scratch);
+                    lwe_ciphertext_plaintext_add_assign(&mut verdict, Plaintext(half));
+                    verdict
+                },
+            )
+            .collect();
+
+        let mut key = LweCiphertext::new(0u64, p.big_lwe_size(), p.modulus());
+        for verdict in &verdicts {
+            lwe_ciphertext_add_assign(&mut key, verdict);
+        }
+        EncryptedKey { ct: key }
+    }
+
+    /// The whole computation: encrypted Caesar ciphertext in, encrypted key out.
+    pub fn crack(&self, letters: &EncryptedLetters) -> Result<EncryptedKey, Error> {
+        Ok(self.blind_argmax(&self.blind_scores(letters)?))
+    }
 }
 
 /// Per-thread working memory for blind rotation.
 struct Scratch {
     fft: Fft,
     buffers: ComputationBuffers,
+    /// Reusable storage for a constant lookup table.
+    table: Vec<u64>,
 }
 
 impl Scratch {
@@ -187,6 +313,10 @@ impl Scratch {
             )
             .unaligned_bytes_required(),
         );
-        Self { fft, buffers }
+        Self {
+            fft,
+            buffers,
+            table: vec![0; params.polynomial_size.0],
+        }
     }
 }

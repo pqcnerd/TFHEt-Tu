@@ -12,7 +12,9 @@ pub mod server;
 
 pub use client::{ClientKey, Slot};
 pub use params::Params;
-pub use server::{EncryptedLetters, EncryptedScores, EvaluationKey, SeededEvaluationKey};
+pub use server::{
+    EncryptedKey, EncryptedLetters, EncryptedScores, EvaluationKey, SeededEvaluationKey,
+};
 
 /// Most ciphertexts the server will sum in one request.
 ///

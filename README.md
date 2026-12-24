@@ -15,7 +15,8 @@ Built in stages:
       are the reference the encrypted circuit has to agree with.
 - [x] **1 — blind scoring.** Encrypted letters in, encrypted scores out: one
       blind rotation per letter, read at 26 coefficients instead of one.
-- [ ] 2 — blind argmax: encrypted scores in, encrypted key out.
+- [x] **2 — blind argmax.** Encrypted scores in, encrypted key out: a
+      round-robin tournament of sign bootstraps, two deep.
 - [ ] 3 — padding, so the server does not learn the message length either.
 - [ ] 4 — the actual server and a client CLI.
 

@@ -2,8 +2,8 @@
 
 use tfhe::core_crypto::prelude::*;
 
-use super::layout::{score_delta, Layout};
-use super::server::{EncryptedLetters, EncryptedScores, SeededEvaluationKey};
+use super::layout::{decode_key, score_delta, Layout};
+use super::server::{EncryptedKey, EncryptedLetters, EncryptedScores, SeededEvaluationKey};
 use super::Params;
 use crate::caesar::ALPHABET;
 
@@ -120,6 +120,12 @@ impl ClientKey {
             );
         }
         EncryptedLetters { list }
+    }
+
+    /// Decrypt the server's answer: the shift it believes was used.
+    pub fn decrypt_key(&self, key: &EncryptedKey) -> u8 {
+        let phase = decrypt_lwe_ciphertext(&self.glwe_sk.as_lwe_secret_key(), &key.ct);
+        decode_key(phase.0)
     }
 
     /// Decrypt the raw phases of the 26 scores.

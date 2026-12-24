@@ -10,12 +10,17 @@ publish = false
 rayon = "1"
 tfhe = { version = "1.9", features = ["shortint"] }
 
-# FHE in an unoptimised build is unusably slow, so optimise everything always.
+# FHE in an unoptimised build is unusably slow, and tfhe-rs's debug assertions
+# and overflow checks alone cost a factor of five. Tests get release codegen.
 [profile.dev]
 opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 [profile.test]
 opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 [profile.release]
 lto = "fat"
