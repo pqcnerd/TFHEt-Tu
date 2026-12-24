@@ -3,15 +3,15 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 
 use et_tu::fhe::client::random_id;
-use et_tu::fhe::{ClientKey, Params};
-use et_tu::remote::Remote;
-use et_tu::{caesar, sample, scoring, wire};
+use et_tu::fhe::{ClientKey, Params, Verdict};
+use et_tu::remote::{Answer, Remote};
+use et_tu::{caesar, sample, scoring, vigenere, wire};
 
 /// Have a Caesar cipher cracked by a server that cannot read it.
 #[derive(Parser)]
@@ -43,6 +43,12 @@ enum Command {
         #[arg(long, value_name = "COUNT", default_value_t = 1)]
         top: usize,
 
+        /// The text is a Vigenère ciphertext with a keyword of this many
+        /// letters. Each column goes to the server as a Caesar ciphertext of
+        /// its own, so the server learns the period and nothing else.
+        #[arg(long, value_name = "LETTERS", conflicts_with = "top")]
+        period: Option<usize>,
+
         /// The ciphertext. Read from standard input if omitted.
         text: Vec<String>,
     },
@@ -52,6 +58,19 @@ enum Command {
         /// How many places to move each letter.
         #[arg(allow_negative_numbers = true)]
         shift: i32,
+
+        /// The text. Read from standard input if omitted.
+        text: Vec<String>,
+    },
+
+    /// Apply a Vigenère keyword to some text.
+    Vigenere {
+        /// Undo the keyword instead.
+        #[arg(long)]
+        decrypt: bool,
+
+        /// The keyword. Only its letters count.
+        keyword: String,
 
         /// The text. Read from standard input if omitted.
         text: Vec<String>,
@@ -145,45 +164,21 @@ fn load_or_generate_key(path: &Path) -> Result<KeyFile> {
     Ok(file)
 }
 
-fn crack(
-    server: &str,
-    key_path: &Path,
-    pad: Option<usize>,
-    top: usize,
-    ciphertext: &str,
-) -> Result<()> {
-    let letters = caesar::letters(ciphertext);
-    if letters.is_empty() {
-        return Err("there are no letters in that text".into());
-    }
-    let file = load_or_generate_key(key_path)?;
+/// What one request cost.
+struct Asked {
+    verdict: Verdict,
+    ciphertexts: usize,
+    compute: Option<Duration>,
+}
+
+/// Encrypt `letters`, have the server crack them, and decrypt its verdict.
+fn ask(remote: &Remote, file: &KeyFile, pad: Option<usize>, letters: &[u8]) -> Result<Asked> {
     let client = &file.key;
-    if letters.len() > client.max_letters() {
-        eprintln!(
-            "using the first {} of {} letters",
-            client.max_letters(),
-            letters.len()
-        );
-    }
-
     let encrypted = match pad {
-        Some(count) => {
-            if !(1..=et_tu::fhe::MAX_CIPHERTEXTS).contains(&count) {
-                return Err(format!(
-                    "--pad must be between 1 and {}",
-                    et_tu::fhe::MAX_CIPHERTEXTS
-                )
-                .into());
-            }
-            client.encrypt_letters_padded(&letters, count)
-        }
-        None => client.encrypt_letters(&letters),
+        Some(count) => client.encrypt_letters_padded(letters, count),
+        None => client.encrypt_letters(letters),
     };
-    let ciphertexts = encrypted.list.glwe_ciphertext_count().0;
-
-    let remote = Remote::new(server);
-    let start = Instant::now();
-    let answer = match remote.crack(file.id, &encrypted)? {
+    let answer: Answer = match remote.crack(file.id, &encrypted)? {
         Some(answer) => answer,
         None => {
             // First contact, or the server has dropped our key since.
@@ -200,16 +195,62 @@ fn crack(
                 .ok_or("the server forgot the key it was just given")?
         }
     };
-    let round_trip = start.elapsed();
     let verdict = client
         .decrypt_verdict(&answer.verdict)
         .map_err(|_| "the server's answer does not decrypt to a verdict under this key")?;
-    let shift = verdict.key();
+    Ok(Asked {
+        verdict,
+        ciphertexts: encrypted.list.glwe_ciphertext_count().0,
+        compute: answer.compute,
+    })
+}
+
+fn crack(
+    server: &str,
+    key_path: &Path,
+    pad: Option<usize>,
+    top: usize,
+    period: Option<usize>,
+    ciphertext: &str,
+) -> Result<()> {
+    let letters = caesar::letters(ciphertext);
+    if letters.is_empty() {
+        return Err("there are no letters in that text".into());
+    }
+    if pad.is_some_and(|count| !(1..=et_tu::fhe::MAX_CIPHERTEXTS).contains(&count)) {
+        return Err(format!(
+            "--pad must be between 1 and {}",
+            et_tu::fhe::MAX_CIPHERTEXTS
+        )
+        .into());
+    }
+    let period = period.unwrap_or(1);
+    if !(1..=letters.len()).contains(&period) {
+        return Err("--period must be between 1 and the number of letters".into());
+    }
+    let file = load_or_generate_key(key_path)?;
+    let longest = letters.len().div_ceil(period);
+    if longest > file.key.max_letters() {
+        eprintln!(
+            "using the first {} of {longest} letters{}",
+            file.key.max_letters(),
+            if period > 1 { " of each column" } else { "" }
+        );
+    }
+
+    let remote = Remote::new(server);
+    let start = Instant::now();
+    let mut asked = Vec::with_capacity(period);
+    for column in vigenere::columns(&letters, period) {
+        asked.push(ask(&remote, &file, pad, &column)?);
+    }
+    let round_trip = start.elapsed();
+    let key: Vec<u8> = asked.iter().map(|a| a.verdict.key()).collect();
 
     if top <= 1 {
-        println!("{}", caesar::decrypt(ciphertext, shift).trim_end());
+        println!("{}", vigenere::decrypt(ciphertext, &key).trim_end());
     } else {
-        for &candidate in verdict.finalists().iter().take(top) {
+        for &candidate in asked[0].verdict.finalists().iter().take(top) {
             let text = caesar::decrypt(ciphertext, candidate);
             println!(
                 "{candidate:>2}  {}",
@@ -217,9 +258,21 @@ fn crack(
             );
         }
     }
+    let ciphertexts: usize = asked.iter().map(|a| a.ciphertexts).sum();
     let plural = if ciphertexts == 1 { "" } else { "s" };
-    eprint!("shift {shift} · {ciphertexts} ciphertext{plural} up, 1 down");
-    if let Some(compute) = answer.compute {
+    if period == 1 {
+        eprint!(
+            "shift {} · {ciphertexts} ciphertext{plural} up, 1 down",
+            key[0]
+        );
+    } else {
+        eprint!(
+            "keyword {} · {period} requests, {ciphertexts} ciphertexts up",
+            vigenere::keyword(&key)
+        );
+    }
+    let compute: Option<Duration> = asked.iter().map(|a| a.compute).sum();
+    if let Some(compute) = compute {
         eprint!(" · server computed for {compute:.1?}");
     }
     eprintln!(" · round trip {round_trip:.1?}");
@@ -299,11 +352,33 @@ fn run() -> Result<()> {
             key,
             pad,
             top,
+            period,
             text,
-        } => crack(&server, &key, pad, top, &read_text(text)?),
+        } => crack(&server, &key, pad, top, period, &read_text(text)?),
         Command::Caesar { shift, text } => {
             let text = read_text(text)?;
             print!("{}", caesar::encrypt(&text, shift.rem_euclid(26) as u8));
+            if !text.ends_with('\n') {
+                println!();
+            }
+            Ok(())
+        }
+        Command::Vigenere {
+            decrypt,
+            keyword,
+            text,
+        } => {
+            let key = caesar::letters(&keyword);
+            if key.is_empty() {
+                return Err("the keyword needs at least one letter".into());
+            }
+            let text = read_text(text)?;
+            let apply = if decrypt {
+                vigenere::decrypt
+            } else {
+                vigenere::encrypt
+            };
+            print!("{}", apply(&text, &key));
             if !text.ends_with('\n') {
                 println!();
             }

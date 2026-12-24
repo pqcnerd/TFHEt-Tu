@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use et_tu::caesar::{self, ALPHABET};
 use et_tu::fhe::layout::Layout;
 use et_tu::fhe::{ClientKey, Error, EvaluationKey, Params, MAX_CIPHERTEXTS};
-use et_tu::{sample, scoring};
+use et_tu::{sample, scoring, vigenere};
 
 struct Keys {
     client: ClientKey,
@@ -145,6 +145,16 @@ fn cracks_every_shift_of_the_oration_blind() {
         let letters: Vec<u8> = plain[..300].iter().map(|l| (l + key) % 26).collect();
         assert_eq!(crack_blind(&letters), key);
     }
+}
+
+#[test]
+fn cracks_a_vigenere_keyword_a_column_at_a_time() {
+    let key = caesar::letters("brutus");
+    let ciphertext = vigenere::encrypt(sample::ANTONY, &key);
+    let columns = vigenere::columns(&caesar::letters(&ciphertext), key.len());
+    let cracked: Vec<u8> = columns.iter().map(|column| crack_blind(column)).collect();
+    assert_eq!(vigenere::keyword(&cracked), "BRUTUS");
+    assert_eq!(vigenere::decrypt(&ciphertext, &cracked), sample::ANTONY);
 }
 
 #[test]

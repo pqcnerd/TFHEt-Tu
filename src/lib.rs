@@ -7,6 +7,8 @@
 //! nor whether its guess was right.
 //!
 //! * [`caesar`] — the cipher itself.
+//! * [`vigenere`] — the same cipher with a different shift per column, which
+//!   the same server cracks a column at a time.
 //! * [`scoring`] — the frequency analysis, in the clear. This is the reference
 //!   that the homomorphic circuit must agree with.
 //! * [`fhe`] — the same analysis on encrypted letters.
@@ -19,4 +21,5 @@ pub mod remote;
 pub mod sample;
 pub mod scoring;
 pub mod service;
+pub mod vigenere;
 pub mod wire;
