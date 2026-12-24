@@ -8,7 +8,9 @@
 //! * [`caesar`] — the cipher itself.
 //! * [`scoring`] — the frequency analysis, in the clear. This is the reference
 //!   that the homomorphic circuit must agree with.
+//! * [`fhe`] — the same analysis on encrypted letters.
 
 pub mod caesar;
+pub mod fhe;
 pub mod sample;
 pub mod scoring;

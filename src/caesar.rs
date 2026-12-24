@@ -73,7 +73,10 @@ mod tests {
 
     #[test]
     fn letters_drops_everything_else() {
-        assert_eq!(letters("Et tu, Brute?"), vec![4, 19, 19, 20, 1, 17, 20, 19, 4]);
+        assert_eq!(
+            letters("Et tu, Brute?"),
+            vec![4, 19, 19, 20, 1, 17, 20, 19, 4]
+        );
         assert!(letters("1234 — ¿qué?").iter().all(|&l| l < 26));
         assert_eq!(letters("…").len(), 0);
     }

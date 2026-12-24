@@ -7,6 +7,7 @@ description = "A server that cracks Caesar ciphers it cannot read, using TFHE."
 publish = false
 
 [dependencies]
+rayon = "1"
 tfhe = { version = "1.9", features = ["shortint"] }
 
 # FHE in an unoptimised build is unusably slow, so optimise everything always.

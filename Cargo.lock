@@ -214,6 +214,7 @@ dependencies = [
 name = "et-tu"
 version = "0.1.0"
 dependencies = [
+ "rayon",
  "tfhe",
 ]
 
