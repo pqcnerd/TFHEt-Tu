@@ -33,10 +33,15 @@ enum Command {
         #[arg(long, default_value = "ettu.key")]
         key: PathBuf,
 
-        /// Always send this many ciphertexts (78 letters each), so the upload
+        /// Always send this many ciphertexts (39 letters each), so the upload
         /// size says nothing about the length of the text.
         #[arg(long, value_name = "CIPHERTEXTS")]
         pad: Option<usize>,
+
+        /// Print this many candidate decryptions, most likely first. The
+        /// candidates are the winners of the 13 first-round duels, so at most 13.
+        #[arg(long, value_name = "COUNT", default_value_t = 1)]
+        top: usize,
 
         /// The ciphertext. Read from standard input if omitted.
         text: Vec<String>,
@@ -140,7 +145,13 @@ fn load_or_generate_key(path: &Path) -> Result<KeyFile> {
     Ok(file)
 }
 
-fn crack(server: &str, key_path: &Path, pad: Option<usize>, ciphertext: &str) -> Result<()> {
+fn crack(
+    server: &str,
+    key_path: &Path,
+    pad: Option<usize>,
+    top: usize,
+    ciphertext: &str,
+) -> Result<()> {
     let letters = caesar::letters(ciphertext);
     if letters.is_empty() {
         return Err("there are no letters in that text".into());
@@ -190,12 +201,22 @@ fn crack(server: &str, key_path: &Path, pad: Option<usize>, ciphertext: &str) ->
         }
     };
     let round_trip = start.elapsed();
-    if !answer.key.fits(client.params()) {
-        return Err("the server's answer is not a ciphertext under this key".into());
-    }
-    let shift = client.decrypt_key(&answer.key);
+    let verdict = client
+        .decrypt_verdict(&answer.verdict)
+        .map_err(|_| "the server's answer does not decrypt to a verdict under this key")?;
+    let shift = verdict.key();
 
-    println!("{}", caesar::decrypt(ciphertext, shift).trim_end());
+    if top <= 1 {
+        println!("{}", caesar::decrypt(ciphertext, shift).trim_end());
+    } else {
+        for &candidate in verdict.finalists().iter().take(top) {
+            let text = caesar::decrypt(ciphertext, candidate);
+            println!(
+                "{candidate:>2}  {}",
+                text.trim_end().replace('\n', "\n    ")
+            );
+        }
+    }
     let plural = if ciphertexts == 1 { "" } else { "s" };
     eprint!("shift {shift} · {ciphertexts} ciphertext{plural} up, 1 down");
     if let Some(compute) = answer.compute {
@@ -206,6 +227,7 @@ fn crack(server: &str, key_path: &Path, pad: Option<usize>, ciphertext: &str) ->
 }
 
 fn demo(plaintext: &str) -> Result<()> {
+    et_tu::fhe::set_threads(None);
     let shift = (random_id() % 26) as u8;
     let ciphertext = caesar::encrypt(plaintext, shift);
     let letters = caesar::letters(&ciphertext);
@@ -240,7 +262,7 @@ fn demo(plaintext: &str) -> Result<()> {
     let scores = server.blind_scores(&encrypted)?;
     println!("server  blind scores {:>10.1?}", t.elapsed());
     let t = Instant::now();
-    let answer = server.blind_argmax(&scores);
+    let answer = server.blind_verdict(&scores);
     println!("server  blind argmax {:>10.1?}", t.elapsed());
     println!(
         "   ◄──  answer {:.0} kB",
@@ -248,12 +270,20 @@ fn demo(plaintext: &str) -> Result<()> {
     );
 
     let t = Instant::now();
-    let guess = client.decrypt_key(&answer);
+    let verdict = client.decrypt_verdict(&answer)?;
+    let guess = verdict.key();
     println!("client  decrypt      {:>10.1?}\n", t.elapsed());
 
     let recovered = caesar::decrypt(&ciphertext, guess);
     let preview: String = recovered.chars().take(64).collect();
-    println!("the server's answer  shift {guess}");
+    let runners_up: Vec<String> = verdict.finalists()[1..4]
+        .iter()
+        .map(u8::to_string)
+        .collect();
+    println!(
+        "the server's answer  shift {guess} (then {})",
+        runners_up.join(", ")
+    );
     println!("which decrypts to    {}…", preview.replace('\n', " "));
     println!(
         "the truth            shift {shift}; plaintext analysis says {}",
@@ -268,8 +298,9 @@ fn run() -> Result<()> {
             server,
             key,
             pad,
+            top,
             text,
-        } => crack(&server, &key, pad, &read_text(text)?),
+        } => crack(&server, &key, pad, top, &read_text(text)?),
         Command::Caesar { shift, text } => {
             let text = read_text(text)?;
             print!("{}", caesar::encrypt(&text, shift.rem_euclid(26) as u8));

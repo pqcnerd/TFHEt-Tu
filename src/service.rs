@@ -1,8 +1,8 @@
 //! The HTTP server.
 //!
 //! It holds evaluation keys and answers crack requests. Everything it ever
-//! sees is either public (an evaluation key) or encrypted (letters in, key
-//! out). See [`wire`](crate::wire) for the routes.
+//! sees is either public (an evaluation key) or encrypted (letters in, a
+//! verdict on the key out). See [`crate::wire`] for the routes.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,7 @@ use crate::wire;
 
 /// The registered evaluation keys, most recently used last.
 ///
-/// An expanded key is about 120 MB, so the store is small and evicts the key
+/// An expanded key is about 110 MB, so the store is small and evicts the key
 /// that has gone unused the longest. An evicted client just registers again.
 struct KeyStore {
     capacity: usize,
@@ -103,7 +103,7 @@ async fn register(State(store): State<Store>, Path(id): Path<String>, body: Byte
     }
 }
 
-/// `POST /v1/crack/{id}`: encrypted letters in, encrypted key out.
+/// `POST /v1/crack/{id}`: encrypted letters in, encrypted verdict out.
 async fn crack(State(store): State<Store>, Path(id): Path<String>, body: Bytes) -> Response {
     let Some(id) = wire::parse_id(&id) else {
         return refuse(StatusCode::BAD_REQUEST, "key id must be 32 hex digits");

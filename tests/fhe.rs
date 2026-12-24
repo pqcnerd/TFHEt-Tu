@@ -33,7 +33,7 @@ fn crack_blind(letters: &[u8]) -> u8 {
         .server
         .crack(&KEYS.client.encrypt_letters(letters))
         .unwrap();
-    KEYS.client.decrypt_key(&answer)
+    KEYS.client.decrypt_verdict(&answer).unwrap().key()
 }
 
 #[test]
@@ -44,8 +44,8 @@ fn scores_match_the_reference_exactly() {
     let inputs: Vec<Vec<u8>> = vec![
         caesar::letters("abcdefghijklmnopqrstuvwxyz"),
         caesar::letters("e"),
-        vec![25; 78],
-        vec![0; 79],
+        vec![25; 39],
+        vec![0; 40],
         oration[..500].to_vec(),
         oration.clone(),
     ];
@@ -76,7 +76,7 @@ fn score_noise_is_negligible() {
     let phases = KEYS.client.decrypt_score_phases(&scores);
     let worst = (0..ALPHABET)
         .map(|s| {
-            let exact = layout().guard() + expected[s] * delta;
+            let exact = layout().score_offset() + expected[s] * delta;
             (phases[s].wrapping_sub(exact) as i64).unsigned_abs()
         })
         .max()

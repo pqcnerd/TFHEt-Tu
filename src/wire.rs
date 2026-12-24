@@ -5,7 +5,7 @@
 //! | request                     | body                    | response         |
 //! |-----------------------------|-------------------------|------------------|
 //! | `PUT /v1/keys/{id}`         | [`SeededEvaluationKey`] | —                |
-//! | `POST /v1/crack/{id}`       | [`EncryptedLetters`]    | [`EncryptedKey`] |
+//! | `POST /v1/crack/{id}`       | [`EncryptedLetters`]    | [`EncryptedVerdict`] |
 //! | `GET /v1/protocol`          | —                       | [`PROTOCOL`]     |
 //!
 //! `{id}` is 32 hex digits chosen at random by the client. It names the
@@ -14,7 +14,7 @@
 //!
 //! [`SeededEvaluationKey`]: crate::fhe::SeededEvaluationKey
 //! [`EncryptedLetters`]: crate::fhe::EncryptedLetters
-//! [`EncryptedKey`]: crate::fhe::EncryptedKey
+//! [`EncryptedVerdict`]: crate::fhe::EncryptedVerdict
 
 use bincode::Options;
 use serde::de::DeserializeOwned;
@@ -22,15 +22,15 @@ use serde::Serialize;
 
 /// Names the message formats and the parameter set. Client and server must
 /// agree on it exactly.
-pub const PROTOCOL: &str = "et-tu/1 tfhe-rs/1.9 PARAM_MESSAGE_2_CARRY_2_KS_PBS_TUNIFORM_2M128";
+pub const PROTOCOL: &str = "et-tu/2 tfhe-rs/1.9 PARAM_MESSAGE_2_CARRY_1_KS_PBS_GAUSSIAN_2M128";
 
-/// Largest evaluation key the server reads. The real one is about 29 MB.
+/// Largest evaluation key the server reads. The real one is about 21 MB.
 pub const MAX_KEY_BYTES: usize = 48 << 20;
 
-/// Largest letter upload the server reads: 64 ciphertexts of 16 KB, with room.
+/// Largest letter upload the server reads: 128 ciphertexts of 8 kB, with room.
 pub const MAX_LETTERS_BYTES: usize = 2 << 20;
 
-/// Largest answer the client reads. The real one is about 16 KB.
+/// Largest answer the client reads. The real one is about 100 kB.
 pub const MAX_ANSWER_BYTES: usize = 1 << 20;
 
 /// Header carrying the time the server spent computing, in microseconds.

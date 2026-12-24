@@ -3,9 +3,9 @@
 use serde::{Deserialize, Serialize};
 use tfhe::core_crypto::prelude::*;
 
-use super::layout::{decode_key, Layout};
-use super::server::{EncryptedKey, EncryptedLetters, EncryptedScores, SeededEvaluationKey};
-use super::{Params, MAX_CIPHERTEXTS};
+use super::layout::{beaten_by, first_won, Layout, Verdict, PAIRS};
+use super::server::{EncryptedLetters, EncryptedScores, EncryptedVerdict, SeededEvaluationKey};
+use super::{Error, Params, MAX_CIPHERTEXTS};
 use crate::caesar::ALPHABET;
 
 /// The client's secret key material.
@@ -142,19 +142,48 @@ impl ClientKey {
         EncryptedLetters { list }
     }
 
-    /// Decrypt the server's answer: the shift it believes was used.
+    /// Decrypt the server's answer: the winners of the 13 duels, best first.
     ///
-    /// Panics if the ciphertext has the wrong size for this key; check with
-    /// [`EncryptedKey::fits`] first if it came from somewhere untrusted.
-    pub fn decrypt_key(&self, key: &EncryptedKey) -> u8 {
-        let phase = decrypt_lwe_ciphertext(&self.glwe_sk.as_lwe_secret_key(), &key.ct);
-        decode_key(phase.0)
+    /// The answer says who won each duel and, for each winner, how many
+    /// winners of earlier duels scored higher. Decrypting it takes no
+    /// comparisons: the order is rebuilt from those counts alone.
+    ///
+    /// Fails if the answer has the wrong size, or does not decrypt to
+    /// outcomes and counts that any 26 scores could have produced — which is
+    /// what a ciphertext made with some other key looks like.
+    pub fn decrypt_verdict(&self, verdict: &EncryptedVerdict) -> Result<Verdict, Error> {
+        const GARBAGE: Error = Error::Malformed("verdict");
+        if !verdict.fits(&self.params) {
+            return Err(GARBAGE);
+        }
+        let key = self.glwe_sk.as_ref();
+        let phase = |ct: &[u16]| {
+            let (mask, body) = ct.split_at(key.len());
+            let dot = mask.iter().zip(key).fold(0u16, |sum, (&a, &bit)| {
+                sum.wrapping_add(a.wrapping_mul(bit as u16))
+            });
+            (body[0].wrapping_sub(dot) as u64) << 48
+        };
+
+        let mut outcomes = [false; PAIRS];
+        for (outcome, ct) in outcomes
+            .iter_mut()
+            .zip(verdict.duels.chunks_exact(key.len() + 1))
+        {
+            *outcome = first_won(phase(ct)).ok_or(GARBAGE)?;
+        }
+        let mut beaten = [0u8; PAIRS];
+        let tallies = verdict.tallies.chunks_exact(key.len() + 1);
+        for (pair, ct) in (1..PAIRS).zip(tallies) {
+            beaten[pair] = beaten_by(phase(ct), pair).ok_or(GARBAGE)?;
+        }
+        Verdict::new(&outcomes, &beaten).ok_or(GARBAGE)
     }
 
     /// Decrypt the raw phases of the 26 scores.
     ///
     /// The protocol never does this — the scores stay on the server and only
-    /// the key comes back. It exists so tests can check the blind computation
+    /// the verdict comes back. It exists so tests can check the blind computation
     /// against the plaintext one and measure its noise.
     pub fn decrypt_score_phases(&self, scores: &EncryptedScores) -> [u64; ALPHABET] {
         let big_sk = self.glwe_sk.as_lwe_secret_key();
@@ -166,7 +195,11 @@ impl ClientKey {
     pub fn decrypt_scores(&self, scores: &EncryptedScores, letters: usize) -> [u64; ALPHABET] {
         let layout = self.layout();
         let delta = layout.score_delta(letters);
-        self.decrypt_score_phases(scores)
-            .map(|phase| (phase.wrapping_sub(layout.guard()).wrapping_add(delta / 2)) / delta)
+        self.decrypt_score_phases(scores).map(|phase| {
+            (phase
+                .wrapping_sub(layout.score_offset())
+                .wrapping_add(delta / 2))
+                / delta
+        })
     }
 }

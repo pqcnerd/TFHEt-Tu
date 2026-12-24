@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::fhe::{EncryptedKey, EncryptedLetters, SeededEvaluationKey};
+use crate::fhe::{EncryptedLetters, EncryptedVerdict, SeededEvaluationKey};
 use crate::wire;
 
 /// Something went wrong talking to the server.
@@ -39,7 +39,7 @@ impl std::error::Error for Error {}
 
 /// The server's answer to a crack request.
 pub struct Answer {
-    pub key: EncryptedKey,
+    pub verdict: EncryptedVerdict,
     /// Time the server reports having spent on the computation.
     pub compute: Option<Duration>,
 }
@@ -136,8 +136,8 @@ impl Remote {
         let (status, compute, body) = Self::read(response, wire::MAX_ANSWER_BYTES)?;
         match status {
             200 => {
-                let key = wire::decode(&body).map_err(|e| Error::Garbled(e.to_string()))?;
-                Ok(Some(Answer { key, compute }))
+                let verdict = wire::decode(&body).map_err(|e| Error::Garbled(e.to_string()))?;
+                Ok(Some(Answer { verdict, compute }))
             }
             404 => Ok(None),
             _ => Err(Self::refused(status, body)),

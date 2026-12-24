@@ -1,15 +1,20 @@
 //! The server: frequency analysis on letters it cannot read.
 //!
 //! Two stages. [`blind_scores`](EvaluationKey::blind_scores) is linear and
-//! costs next to nothing. [`blind_argmax`](EvaluationKey::blind_argmax) is the
-//! only place a bootstrap happens: 77 blind rotations in three layers.
+//! costs next to nothing. [`blind_verdict`](EvaluationKey::blind_verdict) is
+//! the only place a bootstrap happens: 37 blind rotations in three layers.
+
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use tfhe::core_crypto::algorithms::polynomial_algorithms::polynomial_wrapping_monic_monomial_div_assign;
 use tfhe::core_crypto::fft_impl::fft64::math::fft::Fft;
 use tfhe::core_crypto::prelude::*;
 
-use super::layout::{key_half_step, Layout, WIN};
+use super::layout::{Layout, BEAT, DUEL_OFFSET, PAIRS};
 use super::{Error, Params, MAX_CIPHERTEXTS};
 use crate::caesar::ALPHABET;
 use crate::scoring::WEIGHTS;
@@ -36,24 +41,32 @@ pub struct EncryptedLetters {
     pub list: SeededGlweCiphertextListOwned<u64>,
 }
 
-/// The 26 scores, one LWE ciphertext each under the big key, as phases on the
-/// upper half-turn.
+/// The 26 scores, one LWE ciphertext each under the big key, at half scale:
+/// twice each phase is on the upper half-turn.
 pub struct EncryptedScores {
     pub scores: Vec<LweCiphertextOwned<u64>>,
 }
 
-/// The most likely shift, as an element of `Z_26` on the torus, encrypted
-/// under the big LWE key.
+/// The answer: who won each of the 13 duels, and how the 13 winners rank.
+/// See [`layout`](super::layout).
+///
+/// Everything is an LWE ciphertext under the big key, rounded to 16 bits a
+/// coefficient for the trip home. What they encrypt is a quarter-turn one way
+/// or the other, or a multiple of 1/64 of a turn, so nothing is lost.
 #[derive(Serialize, Deserialize)]
-pub struct EncryptedKey {
-    pub ct: LweCiphertextOwned<u64>,
+pub struct EncryptedVerdict {
+    /// One ciphertext per duel, mask then body, back to back.
+    pub duels: Vec<u16>,
+    /// One ciphertext per winner but the first: its tally against the winners
+    /// of earlier duels.
+    pub tallies: Vec<u16>,
 }
 
-impl EncryptedKey {
-    /// Whether this ciphertext has the shape `params` says an answer has.
+impl EncryptedVerdict {
+    /// Whether this has the shape `params` says an answer has.
     pub fn fits(&self, params: &Params) -> bool {
-        self.ct.lwe_size() == params.big_lwe_size()
-            && self.ct.ciphertext_modulus() == params.modulus()
+        let size = params.big_lwe_size().0;
+        self.duels.len() == PAIRS * size && self.tallies.len() == (PAIRS - 1) * size
     }
 }
 
@@ -137,8 +150,8 @@ impl EvaluationKey {
     ///    histogram, as 26 LWE ciphertexts.
     /// 3. Correlate with the weight table: `S(s) = Σ_c w[(c − s) mod 26]·H(c)`.
     ///
-    /// The result is each score scaled by the client's `δ` and lifted by the
-    /// guard band, so it sits on the upper half-turn ready for the argmax.
+    /// The result is each score scaled by the client's `δ` and lifted by half
+    /// the guard band: half of where the argmax wants it.
     pub fn blind_scores(&self, letters: &EncryptedLetters) -> Result<EncryptedScores, Error> {
         let p = &self.params;
         let layout = self.layout();
@@ -193,7 +206,7 @@ impl EvaluationKey {
                         }
                     }
                 }
-                lwe_ciphertext_plaintext_add_assign(&mut score, Plaintext(layout.guard()));
+                lwe_ciphertext_plaintext_add_assign(&mut score, Plaintext(layout.score_offset()));
                 score
             })
             .collect();
@@ -213,146 +226,286 @@ impl EvaluationKey {
         )
     }
 
-    /// Multiply each accumulator by `X^(−φ̃)`, where `φ̃` is the position its
-    /// rotation encrypts. One rotation is a chain of n CMUXes, each against the
-    /// GGSW encryption of one bit of the small key; the rotations are
-    /// independent of each other and run in parallel.
+    /// Carry `job` forward by up to `turn` bits of the small key.
     ///
-    /// This is where all the time goes. Measured alternatives that did not
-    /// help: walking the 60 MB bootstrapping key in cache-sized blocks shared
-    /// by all threads (the loop is bound by FFT throughput, not memory), and a
-    /// work-stealing queue of partial rotations to keep fast cores from idling
-    /// behind slow ones (within noise of this).
-    fn blind_rotate_all(&self, accs: &mut [GlweCiphertextOwned<u64>], rotations: &[Rotation]) {
-        assert_eq!(accs.len(), rotations.len());
-        accs.par_iter_mut()
-            .zip(rotations)
-            .for_each(|(acc, rotation)| {
-                SCRATCH.with_borrow_mut(|scratch| {
-                    let Scratch { fft, buffers } =
-                        scratch.get_or_insert_with(|| Scratch::new(&self.params));
-                    blind_rotate_assign_mem_optimized(
-                        rotation,
-                        acc,
-                        &self.bsk,
-                        fft.as_view(),
-                        buffers.stack(),
-                    );
-                })
-            });
+    /// A blind rotation multiplies the accumulator by `X^(−φ̃)`, where
+    /// `φ̃ = body − Σ mask_i·s_i` is the position the rotation encrypts: first
+    /// by `X^(−body)` in the clear, then one CMUX per key bit, each against
+    /// the GGSW encryption of that bit. This is where all the time goes.
+    fn advance(&self, job: &mut Job<'_>, turn: usize, scratch: &mut Scratch) {
+        let n = self.params.polynomial_size.0;
+        let Scratch {
+            fft,
+            buffers,
+            difference,
+        } = scratch;
+        if job.done == 0 {
+            for poly in job.acc.as_mut().chunks_exact_mut(n) {
+                polynomial_wrapping_monic_monomial_div_assign(
+                    &mut Polynomial::from_container(poly),
+                    MonomialDegree(job.by.body),
+                );
+            }
+        }
+        let bits = self.bsk.as_view().into_ggsw_iter().zip(&job.by.mask);
+        for (ggsw, &a) in bits.skip(job.done).take(turn) {
+            if a != 0 {
+                // acc += bit ⊡ (X^a·acc − acc)
+                for (d, p) in difference
+                    .as_mut()
+                    .chunks_exact_mut(n)
+                    .zip(job.acc.as_ref().chunks_exact(n))
+                {
+                    rotate_and_subtract(d, p, a);
+                }
+                add_external_product_assign_mem_optimized(
+                    &mut job.acc,
+                    &ggsw,
+                    difference,
+                    fft.as_view(),
+                    buffers.stack(),
+                );
+            }
+        }
+        job.done = job.done.saturating_add(turn).min(job.by.mask.len());
     }
 
-    /// The constant polynomial `amplitude · (1 + X + … + X^(N−1))`, trivially
-    /// encrypted.
+    /// Run every blind rotation in `jobs` to completion, on all cores.
     ///
-    /// Blind-rotated by `φ̃`, coefficient `k` becomes `+amplitude` if
-    /// `k + φ̃ < N` and `−amplitude` otherwise (for `φ̃` in the upper half-turn;
-    /// the lower one negates everything). Read as a whole that is a
-    /// thermometer of `φ̃`; read at coefficient 0 it is the sign of the phase.
-    fn constant(&self, amplitude: u64) -> GlweCiphertextOwned<u64> {
+    /// One rotation is a chain of n steps and cannot be split, but it can be
+    /// handed over. So the rotations are passed around: a thread takes one,
+    /// carries it [`TURN`] steps, and swaps it for whichever has been waiting
+    /// longest. All of them advance at the pace of the whole machine and
+    /// finish together.
+    ///
+    /// With no more rotations than threads none is ever waiting, so a thread
+    /// that has finished a turn puts its rotation down and holds out a moment
+    /// for the next thread to do the same, and they trade.
+    ///
+    /// Giving each thread one rotation to itself instead makes the layer as
+    /// slow as its slowest thread. On a laptop with four fast cores and eight
+    /// slow ones the relay measured a fifth to a quarter faster.
+    fn rotate_all<'a>(&self, jobs: Vec<Job<'a>>) -> Vec<GlweCiphertextOwned<u64>> {
+        let relay = Mutex::new(Relay {
+            abandoned: false,
+            unfinished: jobs.len(),
+            finished: jobs.iter().map(|_| None).collect(),
+            waiting: jobs.into_iter().enumerate().collect(),
+        });
+        let changed = Condvar::new();
+        let relay_mutex = &relay;
+        rayon::broadcast(|_| {
+            // If this thread dies with a rotation in hand, the others would
+            // wait for it for ever.
+            let _bail = Bail(relay_mutex, &changed);
+            SCRATCH.with_borrow_mut(|scratch| {
+                let scratch = scratch.get_or_insert_with(|| Scratch::new(&self.params));
+                let mut held: Option<(usize, Job<'a>)> = None;
+                let mut last_turn = Duration::ZERO;
+                loop {
+                    let mut relay = lock(relay_mutex);
+                    // Hand back what was just worked on…
+                    let mut mine = None;
+                    if let Some((index, job)) = held.take() {
+                        if job.done == job.by.mask.len() {
+                            relay.finished[index] = Some(job.acc);
+                            relay.unfinished -= 1;
+                            if relay.unfinished == 0 {
+                                changed.notify_all();
+                            }
+                        } else {
+                            relay.waiting.push_back((index, job));
+                            mine = Some(index);
+                        }
+                    }
+                    // …and take the one that has waited longest.
+                    let mut put_down: Option<Instant> = None;
+                    held = loop {
+                        if relay.abandoned || relay.unfinished == 0 {
+                            return;
+                        }
+                        match relay.waiting.front() {
+                            // Only the one just put down. Give another thread
+                            // a quarter of a turn to come by and trade; it
+                            // will take this one and leave its own.
+                            Some(&(index, _))
+                                if Some(index) == mine
+                                    && relay.waiting.len() == 1
+                                    && relay.unfinished > 1
+                                    && put_down.get_or_insert_with(Instant::now).elapsed()
+                                        < last_turn / 4 =>
+                            {
+                                drop(relay);
+                                std::hint::spin_loop();
+                                relay = lock(relay_mutex);
+                            }
+                            Some(_) => break relay.waiting.pop_front(),
+                            None => {
+                                relay = changed.wait(relay).unwrap_or_else(PoisonError::into_inner)
+                            }
+                        }
+                    };
+                    drop(relay);
+                    let (_, job) = held.as_mut().unwrap();
+                    let start = Instant::now();
+                    self.advance(job, TURN, scratch);
+                    last_turn = start.elapsed();
+                }
+            })
+        });
+        let relay = relay.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let finished: Option<Vec<_>> = relay.finished.into_iter().collect();
+        finished.expect("a worker gave up without panicking")
+    }
+
+    /// A polynomial in the clear, as a ciphertext anyone could have made.
+    fn trivial(&self, body: &[u64]) -> GlweCiphertextOwned<u64> {
         let mut acc = self.new_glwe();
-        acc.get_mut_body().as_mut().fill(amplitude);
+        acc.get_mut_body().as_mut().copy_from_slice(body);
         acc
     }
 
-    /// Coefficient 0 of `acc`, as an LWE ciphertext under the big key.
-    fn constant_term(&self, acc: &GlweCiphertextOwned<u64>) -> LweCiphertextOwned<u64> {
-        let mut out = self.new_big_lwe();
-        extract_lwe_sample_from_glwe_ciphertext(acc, &mut out, MonomialDegree(0));
-        out
+    /// Coefficient 0 of each ciphertext, as LWE ciphertexts under the big key.
+    fn constant_terms(&self, accs: &[GlweCiphertextOwned<u64>]) -> Vec<LweCiphertextOwned<u64>> {
+        accs.iter()
+            .map(|acc| {
+                let mut out = self.new_big_lwe();
+                extract_lwe_sample_from_glwe_ciphertext(acc, &mut out, MonomialDegree(0));
+                out
+            })
+            .collect()
     }
 
-    /// Stage two: encrypted scores in, an encryption of the best shift out.
+    /// Stage two: encrypted scores in, encrypted verdict out.
     ///
     /// Comparing all 325 pairs of scores directly would take 325 bootstraps.
-    /// Blind rotation does it in 52, because a rotated polynomial can be read
-    /// at a position that is itself encrypted:
+    /// This takes 37 blind rotations, in three layers of 13, 12 and 12.
     ///
-    /// 1. **Thermometers.** Blind-rotate a constant by each score. `T_t` is
-    ///    `+WIN` below `N − φ̃_t` and `−WIN` above: score `t` written out in
-    ///    unary, as a ciphertext.
-    /// 2. **Tallies.** Coefficient `N − 1 − φ̃_s` of `T_t` says whether
-    ///    `φ̃_t ≤ φ̃_s`, and of `X^(−1)·T_t` whether `φ̃_t < φ̃_s`. So for each
-    ///    shift `s`, add up the thermometers of all the others — shifted by
-    ///    one position for those with a smaller index, which settles ties —
-    ///    and blind-rotate the *sum* by `N − 1 − φ̃_s`. Coefficient 0 is now
-    ///    `WIN · (wins − losses)` over all 25 opponents at once.
-    /// 3. **Verdicts.** A shift is the maximum iff it won all 25, iff its
-    ///    tally exceeds `24·WIN`. One sign bootstrap each, with the amplitude
-    ///    chosen so the output is `s/26` for the winner and `0` otherwise.
+    /// 1. **Duels.** Shifts `2p` and `2p + 1` are compared by one bootstrap of
+    ///    the difference of their scores, with a table chosen so that the
+    ///    output is at once the outcome and, doubled and added to the two
+    ///    scores, the winner's score. See [`layout`](super::layout). Nothing
+    ///    is selected and no index is carried along: the client reads the 13
+    ///    outcomes, the server goes on with 13 scores without knowing whose.
+    /// 2. **Thermometers.** Blind-rotate a constant by each winner's score.
+    ///    `T_s` is `+BEAT` below `N − φ̃_s` and `−BEAT` above: the score
+    ///    written out in unary, as a ciphertext.
+    /// 3. **Tallies.** Coefficient `N − φ̃_t` of `T_s` says whether
+    ///    `φ̃_s < φ̃_t`. So for each winner `t`, add up the thermometers of the
+    ///    winners *before* it and blind-rotate the sum by `N − φ̃_t`.
+    ///    Coefficient 0 is now `BEAT · (wins − losses)` against all of them
+    ///    at once.
     ///
-    /// Summing the verdicts gives the key. Both layers of comparison use the
-    /// very same rounded positions `φ̃`, so the comparisons are exact integer
-    /// comparisons with ties going to the smaller shift: a strict total order,
-    /// hence exactly one winner, whatever the input.
+    /// In the final each pair is compared exactly once, by the later of the
+    /// two. How many earlier winners beat each one is the inversion table of
+    /// their ranking, which pins the ranking down; the client reads the best
+    /// off it without comparing anything.
+    ///
+    /// Layers 2 and 3 use the very same rounded positions `φ̃`, so the final
+    /// is made of exact integer comparisons, with a tie counted as a loss for
+    /// the later winner: a strict total order, whatever the input. Likewise a
+    /// duel's outcome and its winner's score come from one and the same
+    /// rounded difference.
     ///
     /// What is approximate is the rounding itself. A score lands on one of
-    /// about N positions give or take five, so gaps below a percent or two of
-    /// the full score range are a toss-up.
-    pub fn blind_argmax(&self, scores: &EncryptedScores) -> EncryptedKey {
-        let n = self.params.polynomial_size.0;
+    /// about N positions give or take five or six, so gaps below a percent or
+    /// two of the full score range are a toss-up.
+    pub fn blind_verdict(&self, scores: &EncryptedScores) -> EncryptedVerdict {
         assert_eq!(scores.scores.len(), ALPHABET);
+        let layout = self.layout();
 
-        // Layer 1.
-        let positions: Vec<Rotation> = scores
+        // Layer 1. Scores are held at half scale, so the full-scale
+        // difference is twice the difference.
+        let differences: Vec<Rotation> = scores
             .scores
-            .par_iter()
-            .map(|score| self.rotation_of(score))
-            .collect();
-        let mut thermometers = vec![self.constant(WIN); ALPHABET];
-        self.blind_rotate_all(&mut thermometers, &positions);
-
-        // Layer 2.
-        let mut sums: Vec<GlweCiphertextOwned<u64>> = (0..ALPHABET)
-            .into_par_iter()
-            .map(|shift| {
-                let mut sum = self.new_glwe();
-                for (other, thermometer) in thermometers.iter().enumerate() {
-                    let polys = sum.as_mut().chunks_exact_mut(n);
-                    let terms = thermometer.as_ref().chunks_exact(n);
-                    match other.cmp(&shift) {
-                        std::cmp::Ordering::Equal => {}
-                        std::cmp::Ordering::Greater => {
-                            polys.zip(terms).for_each(|(a, t)| add_assign(a, t))
-                        }
-                        std::cmp::Ordering::Less => polys
-                            .zip(terms)
-                            .for_each(|(a, t)| add_assign_divided_by_x(a, t)),
-                    }
+            .par_chunks_exact(2)
+            .map(|pair| {
+                let mut difference = pair[0].clone();
+                for (d, b) in difference.as_mut().iter_mut().zip(pair[1].as_ref()) {
+                    *d = d.wrapping_sub(*b).wrapping_mul(2);
                 }
-                sum
+                self.rotation_of(&difference)
             })
             .collect();
-        let mirrored: Vec<Rotation> = positions.iter().map(Rotation::mirrored).collect();
-        self.blind_rotate_all(&mut sums, &mirrored);
+        let table = self.trivial(&layout.duel_table());
+        let duels = self.rotate_all(
+            differences
+                .iter()
+                .map(|by| Job::new(table.clone(), by))
+                .collect(),
+        );
+        let outcomes = self.constant_terms(&duels);
 
-        // Layer 3. Shift 0 would contribute zero either way, so it is skipped.
-        let threshold = (ALPHABET as u64 - 2) * WIN;
-        let tallies: Vec<Rotation> = sums[1..]
+        // The winner of each duel, at full scale: a/2 + b/2 + 2·f(d) − 3/8.
+        let winners: Vec<Rotation> = outcomes
             .par_iter()
-            .map(|sum| {
-                let mut tally = self.constant_term(sum);
-                lwe_ciphertext_plaintext_sub_assign(&mut tally, Plaintext(threshold));
-                self.rotation_of(&tally)
+            .zip(scores.scores.par_chunks_exact(2))
+            .map(|(outcome, pair)| {
+                let mut winner = outcome.clone();
+                for ((w, a), b) in winner
+                    .as_mut()
+                    .iter_mut()
+                    .zip(pair[0].as_ref())
+                    .zip(pair[1].as_ref())
+                {
+                    *w = w.wrapping_mul(2).wrapping_add(*a).wrapping_add(*b);
+                }
+                lwe_ciphertext_plaintext_add_assign(
+                    &mut winner,
+                    Plaintext(DUEL_OFFSET.wrapping_neg()),
+                );
+                self.rotation_of(&winner)
             })
             .collect();
-        let mut verdicts: Vec<GlweCiphertextOwned<u64>> = (1..ALPHABET)
-            .map(|shift| self.constant(key_half_step(shift)))
+
+        // Layer 2. The last winner has nobody after it to be compared with,
+        // so it gets no thermometer.
+        let constant = self.trivial(&vec![BEAT; self.params.polynomial_size.0]);
+        let thermometers = self.rotate_all(
+            winners[..PAIRS - 1]
+                .iter()
+                .map(|by| Job::new(constant.clone(), by))
+                .collect(),
+        );
+
+        // Layer 3. Running sums: winner t faces every winner before it.
+        let read_at: Vec<Rotation> = winners[1..].iter().map(Rotation::mirrored).collect();
+        let mut sum = self.new_glwe();
+        let contests = thermometers
+            .iter()
+            .zip(&read_at)
+            .map(|(thermometer, by)| {
+                add_assign(sum.as_mut(), thermometer.as_ref());
+                Job::new(sum.clone(), by)
+            })
             .collect();
-        self.blind_rotate_all(&mut verdicts, &tallies);
+        let tallies = self.constant_terms(&self.rotate_all(contests));
 
-        let mut key = self.new_big_lwe();
-        for (verdict, shift) in verdicts.iter().zip(1..) {
-            lwe_ciphertext_add_assign(&mut key, &self.constant_term(verdict));
-            lwe_ciphertext_plaintext_add_assign(&mut key, Plaintext(key_half_step(shift)));
+        EncryptedVerdict {
+            duels: shorten(&outcomes),
+            tallies: shorten(&tallies),
         }
-        EncryptedKey { ct: key }
     }
 
-    /// The whole computation: encrypted Caesar ciphertext in, encrypted key out.
-    pub fn crack(&self, letters: &EncryptedLetters) -> Result<EncryptedKey, Error> {
-        Ok(self.blind_argmax(&self.blind_scores(letters)?))
+    /// The whole computation: encrypted Caesar ciphertext in, encrypted
+    /// verdict on its key out.
+    pub fn crack(&self, letters: &EncryptedLetters) -> Result<EncryptedVerdict, Error> {
+        Ok(self.blind_verdict(&self.blind_scores(letters)?))
     }
+}
+
+/// Round ciphertexts to 16 bits a coefficient and lay them end to end.
+fn shorten(ciphertexts: &[LweCiphertextOwned<u64>]) -> Vec<u16> {
+    ciphertexts
+        .iter()
+        .flat_map(|ct| ct.as_ref())
+        .map(|long| (long.wrapping_add(1 << 47) >> 48) as u16)
+        .collect()
+}
+
+/// Lock the relay; a panic elsewhere is dealt with by [`Bail`], not here.
+fn lock<'m, 'a>(relay: &'m Mutex<Relay<'a>>) -> std::sync::MutexGuard<'m, Relay<'a>> {
+    relay.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// `acc += term`, coefficient-wise on the torus.
@@ -362,12 +515,62 @@ fn add_assign(acc: &mut [u64], term: &[u64]) {
     }
 }
 
-/// `acc += term · X^(−1)` in `Z[X]/(X^N + 1)`: every coefficient moves down
-/// one place and the constant term comes back at the top, negated.
-fn add_assign_divided_by_x(acc: &mut [u64], term: &[u64]) {
-    let last = acc.len() - 1;
-    add_assign(&mut acc[..last], &term[1..]);
-    acc[last] = acc[last].wrapping_sub(term[0]);
+/// `out = X^a · input − input` in `Z[X]/(X^N + 1)`, for `a` in `0..2N`.
+fn rotate_and_subtract(out: &mut [u64], input: &[u64], a: usize) {
+    let n = input.len();
+    // X^N = −1, so the upper half of the range is the lower half negated.
+    let (negate, a) = (a >= n, a % n);
+    let (wrapped, shifted) = out.split_at_mut(a);
+    // Coefficients that came round the top pick up a sign…
+    for ((o, &x), &same) in wrapped.iter_mut().zip(&input[n - a..]).zip(input) {
+        let x = if negate { x } else { x.wrapping_neg() };
+        *o = x.wrapping_sub(same);
+    }
+    // …the rest just move up `a` places.
+    for ((o, &x), &same) in shifted.iter_mut().zip(input).zip(&input[a..]) {
+        let x = if negate { x.wrapping_neg() } else { x };
+        *o = x.wrapping_sub(same);
+    }
+}
+
+/// Key bits a thread applies to a rotation before passing it on. Small enough
+/// that every rotation gets its share of the fast cores, large enough that
+/// moving an accumulator between caches does not show.
+const TURN: usize = 16;
+
+/// A blind rotation in progress.
+struct Job<'a> {
+    acc: GlweCiphertextOwned<u64>,
+    by: &'a Rotation,
+    /// Key bits applied so far.
+    done: usize,
+}
+
+impl<'a> Job<'a> {
+    fn new(acc: GlweCiphertextOwned<u64>, by: &'a Rotation) -> Self {
+        Self { acc, by, done: 0 }
+    }
+}
+
+/// The rotations of one layer, shared between the threads working on them.
+struct Relay<'a> {
+    waiting: VecDeque<(usize, Job<'a>)>,
+    finished: Vec<Option<GlweCiphertextOwned<u64>>>,
+    unfinished: usize,
+    /// A worker panicked; nobody should wait for its rotation.
+    abandoned: bool,
+}
+
+/// Tells the other workers to stop if this one unwinds.
+struct Bail<'r, 'a>(&'r Mutex<Relay<'a>>, &'r Condvar);
+
+impl Drop for Bail<'_, '_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            lock(self.0).abandoned = true;
+            self.1.notify_all();
+        }
+    }
 }
 
 /// A ciphertext under the small key after rounding to `Z_2N`: an encrypted
@@ -397,7 +600,8 @@ impl Rotation {
         }
     }
 
-    /// The position `N − 1 − φ̃`.
+    /// The position `N − φ̃`: rotating by it brings coefficient `N − φ̃` of
+    /// the accumulator down to coefficient 0.
     fn mirrored(&self) -> Self {
         let turn = 1usize << self.log_modulus.0;
         let wrap = turn - 1;
@@ -407,27 +611,9 @@ impl Rotation {
                 .iter()
                 .map(|&a| turn.wrapping_sub(a) & wrap)
                 .collect(),
-            body: (turn / 2 + turn - 1 - (self.body & wrap)) & wrap,
+            body: (turn / 2 + turn - (self.body & wrap)) & wrap,
             log_modulus: self.log_modulus,
         }
-    }
-}
-
-impl ModulusSwitchedLweCiphertext<usize> for Rotation {
-    fn log_modulus(&self) -> CiphertextModulusLog {
-        self.log_modulus
-    }
-
-    fn lwe_dimension(&self) -> LweDimension {
-        LweDimension(self.mask.len())
-    }
-
-    fn body(&self) -> usize {
-        self.body
-    }
-
-    fn mask(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
-        self.mask.iter().copied()
     }
 }
 
@@ -440,6 +626,8 @@ thread_local! {
 struct Scratch {
     fft: Fft,
     buffers: ComputationBuffers,
+    /// `X^a · acc − acc`, the input to each external product.
+    difference: GlweCiphertextOwned<u64>,
 }
 
 impl Scratch {
@@ -447,13 +635,51 @@ impl Scratch {
         let fft = Fft::new(params.polynomial_size);
         let mut buffers = ComputationBuffers::new();
         buffers.resize(
-            blind_rotate_assign_mem_optimized_requirement::<u64>(
+            add_external_product_assign_mem_optimized_requirement::<u64>(
                 params.glwe_dimension.to_glwe_size(),
                 params.polynomial_size,
                 fft.as_view(),
             )
             .unaligned_bytes_required(),
         );
-        Self { fft, buffers }
+        let difference = GlweCiphertext::new(
+            0u64,
+            params.glwe_dimension.to_glwe_size(),
+            params.polynomial_size,
+            params.modulus(),
+        );
+        Self {
+            fft,
+            buffers,
+            difference,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tfhe::core_crypto::algorithms::polynomial_algorithms::polynomial_wrapping_monic_monomial_mul;
+
+    #[test]
+    fn rotate_and_subtract_matches_the_library() {
+        let n = 64;
+        let input: Vec<u64> = (0..n as u64)
+            .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+            .collect();
+        for a in [0, 1, 5, n - 1, n, n + 1, n + 17, 2 * n - 1] {
+            let mut expected = Polynomial::new(0u64, PolynomialSize(n));
+            polynomial_wrapping_monic_monomial_mul(
+                &mut expected,
+                &Polynomial::from_container(input.as_slice()),
+                MonomialDegree(a),
+            );
+            for (e, x) in expected.as_mut().iter_mut().zip(&input) {
+                *e = e.wrapping_sub(*x);
+            }
+            let mut got = vec![0u64; n];
+            rotate_and_subtract(&mut got, &input, a);
+            assert_eq!(got, expected.into_container(), "a = {a}");
+        }
     }
 }

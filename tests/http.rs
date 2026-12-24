@@ -39,12 +39,15 @@ fn cracks_over_http() {
     assert!(remote.crack(id, &encrypted).unwrap().is_none());
 
     let sent = remote.register(id, &client.evaluation_key()).unwrap();
-    assert!(sent > 20 << 20 && sent < et_tu::wire::MAX_KEY_BYTES);
+    assert!(sent > 16 << 20 && sent < et_tu::wire::MAX_KEY_BYTES);
 
     let answer = remote.crack(id, &encrypted).unwrap().expect("registered");
-    assert!(answer.key.fits(client.params()));
+    assert!(answer.verdict.fits(client.params()));
     assert!(answer.compute.is_some());
-    assert_eq!(client.decrypt_key(&answer.key), shift);
+    assert_eq!(
+        client.decrypt_verdict(&answer.verdict).unwrap().key(),
+        shift
+    );
     assert_eq!(caesar::decrypt(&ciphertext, shift), sample::ANTONY);
 
     // A second client pushes the first out of a one-key store…
@@ -53,10 +56,11 @@ fn cracks_over_http() {
     remote.register(other_id, &other.evaluation_key()).unwrap();
     assert!(remote.crack(id, &encrypted).unwrap().is_none());
 
-    // …and the first client's ciphertexts mean nothing under the second's key:
-    // the server computes all the same, and the answer is noise.
+    // …and the first client's ciphertexts mean nothing under the second's key.
+    // The server computes all the same, and what comes back does not decrypt
+    // to any verdict under the first client's key.
     let answer = remote.crack(other_id, &encrypted).unwrap().unwrap();
-    assert!((other.decrypt_key(&answer.key) as usize) < 26);
+    assert!(client.decrypt_verdict(&answer.verdict).is_err());
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Time each phase of a blind crack.
 //!
-//!     cargo run --release --example bench
+//!     cargo run --release --example bench [threads]
 
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,9 @@ fn median(mut samples: Vec<Duration>) -> Duration {
 }
 
 fn main() {
-    let rounds = 20;
+    let threads = std::env::args().nth(1).and_then(|t| t.parse().ok());
+    println!("threads: {}", et_tu::fhe::set_threads(threads));
+    let rounds = 40;
     let key = 3;
     let letters = caesar::letters(&caesar::encrypt(sample::ANTONY, key));
 
@@ -42,11 +44,11 @@ fn main() {
             score.push(t.elapsed());
 
             let t = Instant::now();
-            let answer = server.blind_argmax(&scores);
+            let answer = server.blind_verdict(&scores);
             argmax.push(t.elapsed());
 
             let t = Instant::now();
-            let guess = client.decrypt_key(&answer);
+            let guess = client.decrypt_verdict(&answer).unwrap().key();
             decrypt.push(t.elapsed());
             assert_eq!(guess, key);
         }

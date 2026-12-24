@@ -2,8 +2,9 @@
 //!
 //! The client sends a Caesar ciphertext that has been encrypted a second time
 //! under TFHE. The server runs frequency analysis on data it cannot see and
-//! returns an encryption of the most likely shift. It learns neither the
-//! message, nor its length, nor the shift, nor whether its guess was right.
+//! returns an encrypted verdict that only the client can read the most likely
+//! shift from. It learns neither the message, nor its length, nor the shift,
+//! nor whether its guess was right.
 //!
 //! * [`caesar`] — the cipher itself.
 //! * [`scoring`] — the frequency analysis, in the clear. This is the reference

@@ -2,14 +2,19 @@
 //!
 //! Security rests on two (R)LWE instances: the GLWE key the client encrypts
 //! letters under and blind rotation outputs under, and the "small" LWE key
-//! that scores are switched to before each blind rotation. Both
-//! instances — dimension, ring degree, noise distribution — are taken verbatim
-//! from tfhe-rs's default parameter set, which targets 128-bit security.
-//! The decomposition bases are kept too; they affect noise and speed but not
+//! that scores are switched to before each blind rotation. Both instances —
+//! dimension, ring degree, noise distribution — and the decomposition bases
+//! are one of tfhe-rs's own parameter sets, unchanged. It targets 128-bit
 //! security.
+//!
+//! Which set is a question of speed only. What a blind rotation costs is
+//! nearly the same for every set at this security level, but a ring of
+//! degree 1024 at rank 2 is about a quarter cheaper than degree 2048 at
+//! rank 1, for the same total dimension and the same noise. The price is
+//! half as many positions to tell scores apart with.
 
 use tfhe::core_crypto::prelude::*;
-use tfhe::shortint::parameters::v1_9::V1_9_PARAM_MESSAGE_2_CARRY_2_KS_PBS_TUNIFORM_2M128 as TFHE_RS_DEFAULT;
+use tfhe::shortint::parameters::v1_4::V1_4_PARAM_MESSAGE_2_CARRY_1_KS_PBS_GAUSSIAN_2M128 as TFHE_RS_SET;
 
 /// Everything both sides must agree on.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,18 +38,18 @@ pub struct Params {
 }
 
 impl Params {
-    /// tfhe-rs `PARAM_MESSAGE_2_CARRY_2_KS_PBS_TUNIFORM_2M128`:
-    /// `n = 918`, `k = 1`, `N = 2048`, q = 2^64.
+    /// tfhe-rs `PARAM_MESSAGE_2_CARRY_1_KS_PBS_GAUSSIAN_2M128`:
+    /// `n = 884`, `k = 2`, `N = 1024`, q = 2^64.
     pub const DEFAULT: Params = Params {
-        lwe_dimension: TFHE_RS_DEFAULT.lwe_dimension,
-        glwe_dimension: TFHE_RS_DEFAULT.glwe_dimension,
-        polynomial_size: TFHE_RS_DEFAULT.polynomial_size,
-        lwe_noise: TFHE_RS_DEFAULT.lwe_noise_distribution,
-        glwe_noise: TFHE_RS_DEFAULT.glwe_noise_distribution,
-        pbs_base_log: TFHE_RS_DEFAULT.pbs_base_log,
-        pbs_level: TFHE_RS_DEFAULT.pbs_level,
-        ks_base_log: TFHE_RS_DEFAULT.ks_base_log,
-        ks_level: TFHE_RS_DEFAULT.ks_level,
+        lwe_dimension: TFHE_RS_SET.lwe_dimension,
+        glwe_dimension: TFHE_RS_SET.glwe_dimension,
+        polynomial_size: TFHE_RS_SET.polynomial_size,
+        lwe_noise: TFHE_RS_SET.lwe_noise_distribution,
+        glwe_noise: TFHE_RS_SET.glwe_noise_distribution,
+        pbs_base_log: TFHE_RS_SET.pbs_base_log,
+        pbs_level: TFHE_RS_SET.pbs_level,
+        ks_base_log: TFHE_RS_SET.ks_base_log,
+        ks_level: TFHE_RS_SET.ks_level,
     };
 
     /// Ciphertexts live on the discretised torus `Z / 2^64 Z`.
