@@ -1,5 +1,7 @@
 # Et tu, Server?
 
+[![CI](https://github.com/pqcnerd/Et-Tu-Server/actions/workflows/ci.yml/badge.svg)](https://github.com/pqcnerd/Et-Tu-Server/actions/workflows/ci.yml)
+
 A server that cracks Caesar ciphers it cannot read.
 
 You hand it a Caesar ciphertext that has been encrypted a second time under
@@ -35,8 +37,21 @@ down. `ettu crack --pad 8` always sends eight ciphertexts so the upload size
 says nothing about the text. `ettu crack --top 3` prints the three best
 candidates the verdict names instead of one.
 
+A Vigenère cipher is a Caesar cipher per column, so the same server cracks
+those too, one request per letter of the keyword, and never sees the keyword:
+
+    $ ettu vigenere lemon "It was the best of times, it was the worst of times, …"
+    Tx iof elq prdx at gtqqg, ve amg gsi icedx at gtqqg, …
+    $ ettu crack --period 5 "Tx iof elq prdx at gtqqg, ve amg gsi icedx at gtqqg, …"
+    It was the best of times, it was the worst of times, …
+    keyword LEMON · 5 requests, 10 ciphertexts up · server computed for 265.9ms · round trip 273.0ms
+
+The client has to know the period. Each column needs enough letters of its
+own to be cracked; see the table under "What is approximate".
+
     cargo test                             # everything, including real HTTP
     cargo run --release --example bench    # per-phase timings
+    cargo run --release --example accuracy # blind against plaintext analysis
     cargo run --release --features baseline --example baseline
                                            # the argmax with tfhe-rs's integer API
 
@@ -141,11 +156,38 @@ modulus switch, which removes the known mean of the error for a binary key),
 plus the key switch. A finalist has been through that twice. Two scores closer
 than about 1–2% of the full range `15·n` are a toss-up.
 
-For English that hardly matters. In simulation the true key leads the runner-up
-by about 14% of the range at the median for 40-letter texts, and by 4% at the
-first percentile. On the 35 lines of the test text (25–40 letters each) the
-blind answer matches the plaintext analysis 35 times out of 35. With nothing
-to go on — an empty text — it still names exactly one shift, at random.
+For English that hardly matters, because a text long enough for frequency
+analysis to work at all leaves a wide gap. `examples/accuracy.rs` enciphers
+400 windows of the sample text per length with random shifts and cracks each
+both ways:
+
+| letters | plaintext analysis finds the key | blind analysis finds the key | the two agree | largest gap the blind one got wrong |
+|--------:|---------:|---------:|---------:|------------------:|
+|      10 |   78.5 % |   77.5 % |   95.2 % | 2.0 % of the range |
+|      20 |   95.8 % |   95.5 % |   98.8 % | 0.7 % of the range |
+|      40 |    100 % |    100 % |    100 % |                 — |
+|      80 |    100 % |    100 % |    100 % |                 — |
+|     160 |    100 % |    100 % |    100 % |                 — |
+
+Short texts defeat frequency analysis whoever runs it. Doing it blind costs
+about a point on top at 10 letters and nothing measurable from 40. The windows
+all come from one speech, so read the first two columns as an illustration,
+not as a property of English. With nothing to go on — an empty text — the
+server still names exactly one shift, at random.
+
+### What can go wrong
+
+Apart from a close call between two scores, two things, both by noise:
+
+- **The answer fails to decode.** A tally is off by more than 2⁻⁷ of a turn,
+  or a duel's outcome by more than 2⁻⁵. Measured noise on a tally is 2⁻¹²·⁶
+  rms, so that is a 48σ event. The client would report an error, not a wrong
+  key. None of the 2000 cracks behind the table above did.
+- **A score is rounded across the end of its range.** That would give a wrong
+  answer silently. The guard bands are 40 positions wide against a rounding
+  error of about 5.5, so even a score at the very end of the range, which
+  takes a text of one repeated letter, is seven standard deviations from
+  wrapping. `tests/fhe.rs` cracks exactly those texts.
 
 ## What the server sees
 
@@ -154,6 +196,7 @@ to go on — an empty text — it still names exactly one shift, at random.
   of one key under another is safe.
 - The **number of ciphertexts**, which bounds the text at 39 letters each.
   `--pad` fixes it.
+- With `--period`, the **number of requests**: the length of the keyword.
 - Ciphertexts in, ciphertexts out. The computation is the same sequence of
   operations for every input, so its timing carries nothing either.
 
@@ -256,6 +299,7 @@ in a single ciphertext, 125 ms.
 ## Layout
 
     src/caesar.rs        the cipher
+    src/vigenere.rs      a Caesar cipher per column
     src/scoring.rs       frequency analysis in the clear: the specification
     src/fhe/params.rs    the LWE and GLWE instances
     src/fhe/layout.rs    encodings: slots, scales, the duel table, tallies
@@ -268,6 +312,7 @@ in a single ciphertext, 125 ms.
     tests/fhe.rs         the encrypted computation against the reference
     tests/http.rs        client and server over a real socket
     examples/bench.rs    per-phase timings
+    examples/accuracy.rs blind against plaintext analysis on short texts
     examples/baseline.rs the argmax with tfhe-rs's integer API
 
 ## Protocol
@@ -282,8 +327,11 @@ Bodies are bincode. `{id}` is 32 random hex digits chosen by the client; a
 `404` on `crack` means the server has dropped the key and wants it again. The
 server keeps the eight most recently used keys, at about 110 MB each.
 
-## Built on
+## Licence
 
-[tfhe-rs](https://github.com/zama-ai/tfhe-rs), `core_crypto` layer only. Its
-licence (BSD-3-Clause-Clear) is worth reading before using any of this for
-more than fun.
+MIT; see `LICENSE`. This is a toy for the pleasure of it: nobody has audited
+it, and a Caesar cipher was never keeping anything safe to begin with.
+
+Built on [tfhe-rs](https://github.com/zama-ai/tfhe-rs), `core_crypto` layer
+only, which has its own licence (BSD-3-Clause-Clear). That one is not MIT and
+is worth reading before using any of this for more than fun.

@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.91.1"
 description = "A server that cracks Caesar ciphers it cannot read, using TFHE."
+license = "MIT"
+repository = "https://github.com/pqcnerd/Et-Tu-Server"
+readme = "README.md"
+keywords = ["fhe", "tfhe", "homomorphic-encryption", "cryptography"]
+categories = ["cryptography"]
 publish = false
 
 [dependencies]
