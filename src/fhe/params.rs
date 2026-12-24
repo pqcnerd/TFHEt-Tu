@@ -1,7 +1,8 @@
 //! Cryptographic parameters.
 //!
-//! Security rests on two (R)LWE instances: the "small" LWE key the client
-//! encrypts under, and the GLWE key that blind rotation outputs under. Both
+//! Security rests on two (R)LWE instances: the GLWE key the client encrypts
+//! letters under and blind rotation outputs under, and the "small" LWE key
+//! that scores are switched to before each blind rotation. Both
 //! instances — dimension, ring degree, noise distribution — are taken verbatim
 //! from tfhe-rs's default parameter set, which targets 128-bit security.
 //! The decomposition bases are kept too; they affect noise and speed but not

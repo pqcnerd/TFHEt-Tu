@@ -1,9 +1,9 @@
 //! Et tu, Server? — a server that cracks Caesar ciphers it cannot read.
 //!
-//! The client sends a Caesar ciphertext that has been encrypted a second time,
-//! letter by letter, under TFHE. The server runs frequency analysis on data it
-//! cannot see and returns an encryption of the most likely shift. It learns
-//! neither the message, nor the shift, nor whether its guess was right.
+//! The client sends a Caesar ciphertext that has been encrypted a second time
+//! under TFHE. The server runs frequency analysis on data it cannot see and
+//! returns an encryption of the most likely shift. It learns neither the
+//! message, nor its length, nor the shift, nor whether its guess was right.
 //!
 //! * [`caesar`] — the cipher itself.
 //! * [`scoring`] — the frequency analysis, in the clear. This is the reference
